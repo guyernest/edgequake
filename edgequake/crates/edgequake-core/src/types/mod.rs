@@ -23,6 +23,7 @@ pub use document::{Document, DocumentStatus};
 pub use embedding::{Embedding, EmbeddingConfig};
 pub use entity::GraphEntity;
 pub use multitenancy::{
+    validate_embedding_triple,
     CreateWorkspaceRequest,
     Membership,
     MembershipRole,

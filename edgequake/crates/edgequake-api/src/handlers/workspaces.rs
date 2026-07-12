@@ -91,7 +91,8 @@ pub use crate::handlers::workspaces_types::{
 };
 
 use edgequake_core::{
-    MetricsTriggerType, NamespaceRegistryError, NamespaceSlug, PipelineConfig, Workspace,
+    validate_embedding_triple, MetricsTriggerType, NamespaceRegistryError, NamespaceSlug,
+    PipelineConfig, Workspace,
 };
 
 // ============ Helper Functions ============
@@ -518,6 +519,36 @@ pub async fn update_tenant(
     if let Some(plan_str) = request.plan {
         tenant.plan = plan_str.parse().unwrap_or(tenant.plan);
     }
+
+    // D-11 (Phase 165.1, REVIEWS.md finding 2): the tenant-default embedding
+    // seam — this is the endpoint the plan-07 repair script uses to fix a
+    // live tenant's `default_embedding_*` row (e.g. the embeddinggemma/768
+    // seed-bug default). Merge then validate the POST-MERGE triple before
+    // persisting (mirrors update_workspace's merged_embedding_triple gate).
+    if request.default_embedding_provider.is_some()
+        || request.default_embedding_model.is_some()
+        || request.default_embedding_dimension.is_some()
+    {
+        let provider = request
+            .default_embedding_provider
+            .clone()
+            .unwrap_or_else(|| tenant.default_embedding_provider.clone());
+        let model = request
+            .default_embedding_model
+            .clone()
+            .unwrap_or_else(|| tenant.default_embedding_model.clone());
+        let dimension = request
+            .default_embedding_dimension
+            .unwrap_or(tenant.default_embedding_dimension);
+
+        validate_embedding_triple(&provider, &model, dimension)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+        tenant.default_embedding_provider = provider;
+        tenant.default_embedding_model = model;
+        tenant.default_embedding_dimension = dimension;
+    }
+
     tenant.updated_at = chrono::Utc::now();
 
     // Save updated tenant
@@ -946,7 +977,14 @@ pub async fn update_workspace(
         .workspace_service
         .update_workspace(workspace_id, update_request)
         .await
-        .map_err(|e| ApiError::NotFound(e.to_string()))?;
+        .map_err(|e| match e {
+            // D-11 (Phase 165.1): a rejected embedding triple must surface as
+            // 400, not the previous blanket 404 — an invalid update should
+            // read as "fix your request", not "workspace not found".
+            edgequake_core::Error::Validation(msg) => ApiError::BadRequest(msg),
+            edgequake_core::Error::NotFound(msg) => ApiError::NotFound(msg),
+            other => ApiError::Internal(other.to_string()),
+        })?;
 
     let response = workspace_to_response(&workspace);
 
@@ -3636,6 +3674,87 @@ mod tests {
         let req = request.unwrap();
         assert_eq!(req.name, Some("Updated Name".to_string()));
         assert!(req.is_active.is_none());
+    }
+
+    // ============================================================
+    // D-11 (Phase 165.1, REVIEWS.md finding 2) — update_tenant
+    // default_embedding_* validation seam.
+    // ============================================================
+
+    #[tokio::test]
+    async fn test_update_tenant_rejects_invalid_default_embedding_triple() {
+        let state = crate::state::AppState::test_state();
+        let tenant = state
+            .workspace_service
+            .create_tenant(edgequake_core::Tenant::new(
+                "Embed Tenant Reject",
+                "embed-tenant-reject",
+            ))
+            .await
+            .expect("create tenant");
+
+        let result = update_tenant(
+            State(state.clone()),
+            Path(tenant.tenant_id),
+            Json(UpdateTenantRequest {
+                name: None,
+                description: None,
+                plan: None,
+                is_active: None,
+                default_embedding_provider: Some("ollama".to_string()),
+                default_embedding_model: Some("embeddinggemma".to_string()),
+                default_embedding_dimension: Some(768),
+            }),
+        )
+        .await;
+
+        match result {
+            Err(ApiError::BadRequest(_)) => {}
+            other => panic!("expected ApiError::BadRequest, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_tenant_persists_valid_default_embedding_triple() {
+        let state = crate::state::AppState::test_state();
+        let tenant = state
+            .workspace_service
+            .create_tenant(edgequake_core::Tenant::new(
+                "Embed Tenant Accept",
+                "embed-tenant-accept",
+            ))
+            .await
+            .expect("create tenant");
+
+        let Json(response) = update_tenant(
+            State(state.clone()),
+            Path(tenant.tenant_id),
+            Json(UpdateTenantRequest {
+                name: None,
+                description: None,
+                plan: None,
+                is_active: None,
+                default_embedding_provider: Some("openai".to_string()),
+                default_embedding_model: Some("text-embedding-3-large".to_string()),
+                default_embedding_dimension: Some(3072),
+            }),
+        )
+        .await
+        .expect("a fully-consistent D-09 triple must persist");
+
+        assert_eq!(response.default_embedding_provider, "openai");
+        assert_eq!(response.default_embedding_model, "text-embedding-3-large");
+        assert_eq!(response.default_embedding_dimension, 3072);
+
+        // Re-fetch to confirm the write actually landed, not just the response echo.
+        let refetched = state
+            .workspace_service
+            .get_tenant(tenant.tenant_id)
+            .await
+            .expect("get tenant")
+            .expect("tenant must exist");
+        assert_eq!(refetched.default_embedding_model, "text-embedding-3-large");
+        assert_eq!(refetched.default_embedding_dimension, 3072);
     }
 
     #[test]

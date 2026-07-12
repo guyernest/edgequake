@@ -97,6 +97,25 @@ pub struct UpdateTenantRequest {
     pub plan: Option<String>,
     /// Whether the tenant is active.
     pub is_active: Option<bool>,
+
+    // === Default Embedding Configuration (Phase 165.1 D-11) ===
+    /// New default embedding provider for new workspaces. Only `"openai"`
+    /// passes the D-09/D-11 validation gate. Validated together with
+    /// `default_embedding_model`/`default_embedding_dimension` (the
+    /// post-merge triple) before persisting — this is the endpoint the
+    /// plan-07 repair script uses to fix a tenant's `default_embedding_*`
+    /// row (e.g. the live `embeddinggemma`/768 seed-bug default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_embedding_provider: Option<String>,
+    /// New default embedding model. Must be one of the D-09 allowlist:
+    /// `text-embedding-3-small`, `text-embedding-3-large`,
+    /// `text-embedding-ada-002`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_embedding_model: Option<String>,
+    /// New default embedding dimension. Must match the model's canonical
+    /// dimension.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_embedding_dimension: Option<usize>,
 }
 
 /// Request to create a new workspace.
@@ -791,6 +810,9 @@ mod tests {
             description: None,
             plan: Some("enterprise".to_string()),
             is_active: Some(false),
+            default_embedding_provider: None,
+            default_embedding_model: None,
+            default_embedding_dimension: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();

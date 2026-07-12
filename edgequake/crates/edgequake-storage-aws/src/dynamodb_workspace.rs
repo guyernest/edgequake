@@ -62,8 +62,9 @@ use uuid::Uuid;
 
 use edgequake_core::error::{Error, Result};
 use edgequake_core::types::{
-    CreateWorkspaceRequest, Membership, MembershipRole, MetricsSnapshot, MetricsTriggerType,
-    Tenant, TenantContext, UpdateWorkspaceRequest, Workspace, WorkspaceStats,
+    validate_embedding_triple, CreateWorkspaceRequest, Membership, MembershipRole,
+    MetricsSnapshot, MetricsTriggerType, Tenant, TenantContext, UpdateWorkspaceRequest, Workspace,
+    WorkspaceStats,
 };
 use edgequake_core::WorkspaceService;
 
@@ -213,6 +214,31 @@ fn generate_slug(name: &str) -> String {
         .collect::<String>()
         .trim_matches('-')
         .to_string()
+}
+
+/// D-11 (Phase 165.1): compute the post-merge embedding triple for an
+/// `UpdateWorkspaceRequest` without mutating or persisting anything.
+///
+/// Pure, no I/O — factored out of `update_workspace` specifically so the
+/// merge+validate logic is unit-testable without a live DynamoDB client.
+/// Request fields present override the workspace's current value; absent
+/// fields keep the existing workspace value.
+fn merged_embedding_triple(
+    workspace: &Workspace,
+    request: &UpdateWorkspaceRequest,
+) -> (String, String, usize) {
+    let provider = request
+        .embedding_provider
+        .clone()
+        .unwrap_or_else(|| workspace.embedding_provider.clone());
+    let model = request
+        .embedding_model
+        .clone()
+        .unwrap_or_else(|| workspace.embedding_model.clone());
+    let dimension = request
+        .embedding_dimension
+        .unwrap_or(workspace.embedding_dimension);
+    (provider, model, dimension)
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +487,15 @@ impl WorkspaceService for DynamoWorkspaceService {
                 workspace = workspace.with_embedding_dimension(detected);
             }
         }
+
+        // 3b. D-11 (Phase 165.1): validate the fully-resolved embedding triple
+        //     BEFORE any write — a bad config (e.g. the embeddinggemma/768
+        //     seed-bug default, or a client-supplied mismatch) must never enter.
+        validate_embedding_triple(
+            &workspace.embedding_provider,
+            &workspace.embedding_model,
+            workspace.embedding_dimension,
+        )?;
 
         // 4. Claim the slug-uniqueness key FIRST with a conditional put
         //    (attribute_not_exists) so a duplicate slug fails cleanly before any
@@ -739,6 +774,20 @@ impl WorkspaceService for DynamoWorkspaceService {
             .read_workspace(workspace_id)
             .await?
             .ok_or_else(|| Error::not_found(format!("Workspace {} not found", workspace_id)))?;
+
+        // D-11 (Phase 165.1): validate the FINAL post-merge embedding triple
+        // BEFORE persisting — rejects a partial update that pairs a new model
+        // against a stale/mismatched dimension (or vice versa). Only runs when
+        // the request actually touches an embedding field, so an unrelated
+        // update (e.g. renaming) on an already-invalid legacy row is not
+        // blocked by this gate (that repair goes through D-10's proper path).
+        if request.embedding_model.is_some()
+            || request.embedding_provider.is_some()
+            || request.embedding_dimension.is_some()
+        {
+            let (provider, model, dimension) = merged_embedding_triple(&workspace, &request);
+            validate_embedding_triple(&provider, &model, dimension)?;
+        }
 
         if let Some(name) = request.name {
             workspace.name = name;

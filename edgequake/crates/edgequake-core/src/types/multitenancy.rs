@@ -368,6 +368,66 @@ pub const DEFAULT_EMBEDDING_PROVIDER: &str = "ollama";
 /// Synced with models.toml [defaults] section.
 pub const DEFAULT_EMBEDDING_DIMENSION: usize = 768;
 
+/// D-11 (Phase 165.1) — explicit embedding-triple allowlist gate.
+///
+/// Validates `(provider, model, dimension)` against the D-09-locked OpenAI
+/// embedding family. This is a CLOSED allowlist, not a heuristic: it
+/// deliberately does NOT delegate to [`Workspace::detect_provider_from_model`]
+/// or [`Workspace::detect_dimension_from_model`] — their permissive fallbacks
+/// (unknown model -> provider defaults to `"openai"`; unknown dimension ->
+/// [`DEFAULT_EMBEDDING_DIMENSION`], currently 768) would silently accept
+/// `provider="openai", model="garbage", dimension=768` (REVIEWS.md finding 3).
+///
+/// | model | dimension |
+/// |-------|-----------|
+/// | `text-embedding-3-small` | 1536 |
+/// | `text-embedding-3-large` | 3072 |
+/// | `text-embedding-ada-002`  | 1536 |
+///
+/// `provider` MUST be exactly `"openai"`. Any other provider, any model not
+/// in the table above, or a dimension that doesn't match the model's
+/// canonical value returns `Err`.
+///
+/// Called at every seam that can introduce or ship an embedding
+/// configuration: `create_workspace`/`update_workspace` (write seams),
+/// `update_tenant`'s `default_embedding_*` (tenant-default write seam),
+/// `snapshot_export` (ship seam), and the `edgequake-batch` CLI's
+/// embedding-provider/vector-index construction.
+pub fn validate_embedding_triple(
+    provider: &str,
+    model: &str,
+    dimension: usize,
+) -> crate::Result<()> {
+    if provider != "openai" {
+        return Err(crate::Error::validation(format!(
+            "Unsupported embedding provider '{provider}': only 'openai' is a valid \
+             embedding provider under the locked D-09 triple (model='{model}', \
+             dimension={dimension})"
+        )));
+    }
+
+    let expected_dimension = match model {
+        "text-embedding-3-small" | "text-embedding-ada-002" => 1536,
+        "text-embedding-3-large" => 3072,
+        _ => {
+            return Err(crate::Error::validation(format!(
+                "Unknown embedding model '{model}': must be one of \
+                 text-embedding-3-small, text-embedding-3-large, \
+                 text-embedding-ada-002 (D-09 allowlist)"
+            )));
+        }
+    };
+
+    if dimension != expected_dimension {
+        return Err(crate::Error::validation(format!(
+            "Embedding dimension mismatch: model '{model}' requires dimension \
+             {expected_dimension} but got {dimension}"
+        )));
+    }
+
+    Ok(())
+}
+
 impl Workspace {
     /// Create a new workspace with default model configuration.
     ///
