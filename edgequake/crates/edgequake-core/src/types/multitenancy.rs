@@ -1231,4 +1231,48 @@ mod tests {
         assert!(ctx.is_valid());
         assert!(ctx.can_write());
     }
+
+    // ============================================================
+    // D-11 (Phase 165.1) — validate_embedding_triple allowlist gate
+    // ============================================================
+
+    #[test]
+    fn test_validate_embedding_triple_accepts_all_three_allowlisted_models() {
+        assert!(validate_embedding_triple("openai", "text-embedding-3-small", 1536).is_ok());
+        assert!(validate_embedding_triple("openai", "text-embedding-3-large", 3072).is_ok());
+        assert!(validate_embedding_triple("openai", "text-embedding-ada-002", 1536).is_ok());
+    }
+
+    #[test]
+    fn test_validate_embedding_triple_rejects_dimension_mismatch() {
+        // The exact live-bug shape: a valid OpenAI model name paired with the
+        // Ollama-default dimension (768) instead of its real 1536.
+        let err = validate_embedding_triple("openai", "text-embedding-3-small", 768)
+            .expect_err("dimension mismatch must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("1536") || msg.to_lowercase().contains("dimension"));
+    }
+
+    #[test]
+    fn test_validate_embedding_triple_rejects_non_openai_provider() {
+        // D-09 locks the triple to OpenAI only — ollama/embeddinggemma/768 (the
+        // live seed-bug default) must be rejected outright, not "detected" as valid.
+        let err = validate_embedding_triple("ollama", "embeddinggemma", 768)
+            .expect_err("non-OpenAI provider must be rejected");
+        assert!(err.to_string().to_lowercase().contains("openai"));
+    }
+
+    #[test]
+    fn test_validate_embedding_triple_rejects_unknown_model_allowlist_loophole_closed() {
+        // REVIEWS.md finding 3: detect_provider_from_model's permissive fallback
+        // would resolve an unknown model to provider="openai" and
+        // detect_dimension_from_model would fall back to DEFAULT_EMBEDDING_DIMENSION
+        // (768) — validate_embedding_triple must NOT delegate to either helper.
+        // A garbage model name is rejected even when paired with provider="openai"
+        // and a plausible-looking dimension.
+        let err = validate_embedding_triple("openai", "garbage", 768)
+            .expect_err("unknown model must be rejected by the explicit allowlist");
+        let msg = err.to_string().to_lowercase();
+        assert!(msg.contains("garbage") || msg.contains("unknown") || msg.contains("model"));
+    }
 }

@@ -1159,6 +1159,49 @@ mod tests {
         );
     }
 
+    /// D-11 (Phase 165.1, threat T-165.1-02-02): `snapshot_export` must REFUSE
+    /// (return Err) to write a manifest whose `workspace.embedding_*` triple is
+    /// invalid/mismatched — never a warn-and-continue. Uses the same lightweight
+    /// in-memory `sources` as the traversal test (not `fixture_state()`, which
+    /// panics pre-existingly in this checkout and is unrelated to this change) —
+    /// the gate must fire before any storage access, so a bare `Workspace::new`
+    /// (which carries the invalid ollama/embeddinggemma/768 default) is enough.
+    #[tokio::test]
+    async fn test_export_refuses_invalid_embedding_triple() {
+        let sources = SnapshotExportSources {
+            kv_storage: Arc::new(edgequake_storage::MemoryKVStorage::new("test")),
+            graph_storage: Arc::new(edgequake_storage::MemoryGraphStorage::new("test")),
+            vector_storage: Arc::new(edgequake_storage::MemoryVectorStorage::new("test", 1536)),
+            embedding_provider: Arc::new(edgequake_llm::MockProvider::new()),
+        };
+        // Default Workspace::new (no explicit embedding config) carries the
+        // invalid ollama/embeddinggemma/768 triple (SPEC-032 defaults) unless
+        // EDGEQUAKE_DEFAULT_EMBEDDING_* env vars are set — which they are not
+        // in this test process.
+        let workspace = Workspace::new(uuid::Uuid::new_v4(), "Bad Embedding", "bad-embedding");
+        let target = tempfile::tempdir().expect("target dir");
+        let snapshot_uri = target.path().join("snap").display().to_string();
+
+        let err = export_workspace_snapshot(
+            &sources,
+            &workspace,
+            "bad-embedding",
+            &snapshot_uri,
+            "write-and-store",
+        )
+        .await
+        .expect_err("an invalid/mismatched embedding triple must refuse export, not ship it");
+        assert!(
+            !err.to_string().is_empty(),
+            "refusal must carry a descriptive error"
+        );
+        // Refused BEFORE any file was staged/published to the target dir.
+        assert!(
+            !std::path::PathBuf::from(&snapshot_uri).join(MANIFEST_FILE).exists(),
+            "no manifest must be written when the embedding triple is invalid"
+        );
+    }
+
     /// Minimal HTTP/1.1 test double standing in for S3: accepts connections, parses the
     /// request line + `Content-Length` header, drains the body, replies 200, and records
     /// the request path. No TLS, no chunked-transfer support — sufficient because

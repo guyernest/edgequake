@@ -1662,3 +1662,66 @@ async fn handle_preview_command(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ============================================================
+    // D-11 (Phase 165.1, threat T-165.1-02-03) — batch-CLI dimension
+    // reconciliation regression.
+    //
+    // Reproduces the exact live-bug shape: `create_embedding_provider` built
+    // an OpenAI provider from `config.embedding_model` alone, while
+    // `create_storage_backends` sized the S3 vector index from
+    // `config.embedding_dimension` alone — the two were never cross-checked,
+    // so a namespace registry row with model="text-embedding-3-small" (real
+    // dim 1536) but embedding_dimension=768 would silently build a
+    // wrong-dimension index.
+    // ============================================================
+
+    #[test]
+    fn test_create_embedding_provider_rejects_dimension_disagreement() {
+        // 907-vs-938 disagreement: the model implies 1536, the configured S3
+        // index dimension says 768 — must be reconciled (rejected), not built.
+        let err = create_embedding_provider("fake-api-key", "text-embedding-3-small", 768)
+            .expect_err("model/index-dimension disagreement must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("dimension") || msg.contains("1536") || msg.contains("768"),
+            "error must describe the dimension disagreement; got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_create_embedding_provider_accepts_reconciled_dimension() {
+        create_embedding_provider("fake-api-key", "text-embedding-3-small", 1536)
+            .expect("model and configured index dimension agree — must succeed");
+    }
+
+    #[test]
+    fn test_check_embedding_dimension_consistency_rejects_disagreement() {
+        // Pure, no-I/O regression test for the `create_storage_backends`
+        // seam (938): the Command::Store cache-hit path calls
+        // create_storage_backends WITHOUT ever calling
+        // create_embedding_provider (cached embed results skip provider
+        // construction), so create_storage_backends needs its OWN
+        // reconciliation check — exercised here directly (no AWS I/O) rather
+        // than through the full async fn, which requires live AWS config.
+        let err = check_embedding_dimension_consistency("text-embedding-3-small", 768)
+            .expect_err("model/index-dimension disagreement must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("dimension") || msg.contains("1536") || msg.contains("768"),
+            "error must describe the dimension disagreement; got: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn test_check_embedding_dimension_consistency_accepts_reconciled_dimension() {
+        check_embedding_dimension_consistency("text-embedding-3-small", 1536)
+            .expect("model and configured index dimension agree — must succeed");
+    }
+}

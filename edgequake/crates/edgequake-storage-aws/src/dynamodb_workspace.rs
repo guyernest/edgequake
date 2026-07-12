@@ -1053,4 +1053,76 @@ mod tests {
         assert_eq!(restored.updated_at, workspace.updated_at);
         assert_eq!(restored.max_documents(), Some(5000));
     }
+
+    // ============================================================
+    // D-11 (Phase 165.1) — update_workspace embedding-triple validation
+    //
+    // `merged_embedding_triple` is a pure helper (no AWS client) factored out
+    // of `update_workspace` specifically so the merge+validate logic is
+    // testable without a live DynamoDB client.
+    // ============================================================
+
+    #[test]
+    fn test_merged_embedding_triple_partial_update_pairs_new_model_with_stale_dimension() {
+        // The workspace already has a valid triple (1536-dim small model). A
+        // partial update request only changes the model to the 3072-dim large
+        // model, leaving embedding_dimension untouched — the post-merge triple
+        // must be rejected (1536 != 3072 for text-embedding-3-large).
+        let tenant_id = Uuid::new_v4();
+        let workspace = Workspace::new(tenant_id, "KB", "kb-1").with_embedding_config(
+            "text-embedding-3-small",
+            "openai",
+            1536,
+        );
+        let request = UpdateWorkspaceRequest {
+            embedding_model: Some("text-embedding-3-large".to_string()),
+            ..Default::default()
+        };
+
+        let (provider, model, dimension) = merged_embedding_triple(&workspace, &request);
+        assert_eq!(provider, "openai");
+        assert_eq!(model, "text-embedding-3-large");
+        assert_eq!(dimension, 1536); // stale — kept from the workspace, not re-derived
+
+        let err = edgequake_core::validate_embedding_triple(&provider, &model, dimension)
+            .expect_err("stale dimension paired with the new model must be rejected");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn test_merged_embedding_triple_full_consistent_update_is_valid() {
+        let tenant_id = Uuid::new_v4();
+        let workspace = Workspace::new(tenant_id, "KB", "kb-2").with_embedding_config(
+            "text-embedding-3-small",
+            "openai",
+            1536,
+        );
+        let request = UpdateWorkspaceRequest {
+            embedding_model: Some("text-embedding-3-large".to_string()),
+            embedding_provider: Some("openai".to_string()),
+            embedding_dimension: Some(3072),
+            ..Default::default()
+        };
+
+        let (provider, model, dimension) = merged_embedding_triple(&workspace, &request);
+        assert_eq!((provider.as_str(), model.as_str(), dimension), ("openai", "text-embedding-3-large", 3072));
+        edgequake_core::validate_embedding_triple(&provider, &model, dimension)
+            .expect("fully-consistent update must validate");
+    }
+
+    #[test]
+    fn test_merged_embedding_triple_no_request_fields_keeps_workspace_values() {
+        let tenant_id = Uuid::new_v4();
+        let workspace = Workspace::new(tenant_id, "KB", "kb-3").with_embedding_config(
+            "text-embedding-3-small",
+            "openai",
+            1536,
+        );
+        let request = UpdateWorkspaceRequest::default();
+
+        let (provider, model, dimension) = merged_embedding_triple(&workspace, &request);
+        assert_eq!(provider, workspace.embedding_provider);
+        assert_eq!(model, workspace.embedding_model);
+        assert_eq!(dimension, workspace.embedding_dimension);
+    }
 }
