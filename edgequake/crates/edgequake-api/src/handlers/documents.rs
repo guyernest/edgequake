@@ -61,6 +61,22 @@ use edgequake_storage::ListPdfFilter;
 pub use crate::handlers::documents_types::*;
 
 // ============================================================================
+// 165.1-01 (D-07) — Document status lifecycle: `chunked` vs `completed`
+// ============================================================================
+
+/// Terminal status for a document that finished chunk+embed but has NOT had entity/
+/// relationship extraction run (D-07 — extraction moved off the pipeline to the agent tier,
+/// Phase 165.1). Every pipeline-success write (`reprocess_document_from_s3`, upload
+/// auto-processing, the re-ingest handler, and the async `TaskProcessor`) writes this status
+/// on success, honestly reporting `entity_count = 0` rather than a `completed` that implies
+/// extraction ran (REVIEWS.md finding 4).
+///
+/// `"completed"` is reserved for the (165.1 plan 04) `store_extractions` write-back path —
+/// i.e. extraction results have actually been persisted to the graph. The pipeline itself
+/// must never write `"completed"` again.
+pub(crate) const STATUS_CHUNKED: &str = "chunked";
+
+// ============================================================================
 // Phase 33 — Schema Gate: pure, AppState-free helpers (re-pointed to namespace
 // SchemaProposal in 33-04 — SCHEMA-CONSOLIDATE)
 // ============================================================================
@@ -6053,6 +6069,51 @@ mod tests {
         assert_eq!(
             final_meta["status"], "completed",
             "auto-processed upload must land at completed, not stuck at extracting/chunk_count=0"
+        );
+    }
+
+    // =========================================================================
+    // 165.1-01 (D-07/EXT-07) — honest `chunked` status, not a false `completed`
+    // =========================================================================
+
+    /// The reprocess success path must write the honest `STATUS_CHUNKED` status —
+    /// extraction has moved to the agent tier, so 0 entities is the EXPECTED outcome of a
+    /// successful chunk+embed, not a failure signal. RED until Task 2 flips the status write
+    /// in `reprocess_document_from_s3` from a hardcoded `"completed"` to `STATUS_CHUNKED`.
+    #[tokio::test]
+    async fn test_reprocess_success_status_is_chunked_not_completed() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-chunked-status";
+        seed_uploaded_doc(&state, &ws, doc_id, "extracting", &reprocess_test_content()).await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("reprocess must succeed");
+
+        assert!(outcome.chunk_count > 0, "reprocess must still produce real chunks");
+        assert_eq!(
+            outcome.entity_count, 0,
+            "D-07: extraction moved off the pipeline — 0 entities is honest, not a failure"
+        );
+
+        let final_meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_meta["status"], STATUS_CHUNKED,
+            "success must write the honest '{}' status, never 'completed' (which implies \
+             extraction ran — reserved for the store_extractions write-back path)",
+            STATUS_CHUNKED
         );
     }
 }

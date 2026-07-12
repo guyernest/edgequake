@@ -2004,4 +2004,79 @@ mod tests {
         let tenants3 = state3.workspace_service.list_tenants(10, 0).await.unwrap();
         assert_eq!(tenants3.len(), 0, "no tenant must be seeded on >63 char namespace");
     }
+
+    // =========================================================================
+    // 165.1-01 (D-07/D-08, T-165.1-01-01) — create_workspace_pipeline must never
+    // construct an extractor from workspace.llm_provider/llm_model, and must not
+    // silently fall back to the (extractor-free, embedding-free) global default
+    // pipeline when it doesn't (Pitfall 2 — the "DEFAULT pipeline (Ollama!)" trap).
+    // =========================================================================
+
+    /// Mirrors the live `help` workspace's stale row: `llm_provider="ollama"` /
+    /// `llm_model="gemma3:12b"` — unreachable from Lambda. Both providers are
+    /// independently CONSTRUCTABLE pre-fix (Ollama construction never touches the
+    /// network — it only fails at call time), so pre-fix this workspace hits the
+    /// "success" branch of `create_workspace_pipeline` and attaches a real Ollama
+    /// extractor; it does NOT hit the silent-fallback branch. RED until Task 2 stops
+    /// building the LLM provider/extractor entirely.
+    #[tokio::test]
+    async fn create_workspace_pipeline_never_builds_extractor_from_stale_ollama_row() {
+        let state = AppState::test_state();
+
+        let tenant = state
+            .workspace_service
+            .create_tenant(edgequake_core::Tenant::new("t-165-1-01", "t-165-1-01"))
+            .await
+            .expect("create_tenant must succeed");
+
+        let mut request = edgequake_core::CreateWorkspaceRequest::new("help-like");
+        request.llm_provider = Some("ollama".to_string());
+        request.llm_model = Some("gemma3:12b".to_string());
+        request.embedding_provider = Some("mock".to_string());
+        request.embedding_model = Some("mock-embedding".to_string());
+        request.embedding_dimension = Some(1536);
+
+        let ws = state
+            .workspace_service
+            .create_workspace(tenant.tenant_id, request)
+            .await
+            .expect("create_workspace must succeed");
+        assert_eq!(
+            ws.llm_provider, "ollama",
+            "sanity: workspace carries the live help row's stale ollama config"
+        );
+
+        let pipeline = state.create_workspace_pipeline(&ws.workspace_id.to_string()).await;
+
+        // D-07/D-08: no extractor may EVER be attached, regardless of workspace.llm_provider.
+        // Checked directly via the pipeline's own accessor — no network touch, no RED flakiness.
+        assert!(
+            pipeline.extractor().is_none(),
+            "create_workspace_pipeline must never construct an extractor from \
+             workspace.llm_provider/llm_model"
+        );
+        // AND it must not be the silent fallback to the global default pipeline (Pitfall 2) —
+        // a genuine workspace-specific pipeline was built, carrying the workspace's own
+        // (constructable) embedding provider. test_state()'s global default pipeline has
+        // neither an extractor NOR an embedding provider, so this also distinguishes
+        // "correctly built, extractor-free" from "silently fell back to the bare default".
+        assert!(
+            pipeline.embedding_provider().is_some(),
+            "must build a genuine workspace-specific pipeline (with embeddings), not silently \
+             fall back to the extractor-free+embedding-free global default"
+        );
+
+        // Functional sanity: chunk+embed still works end to end, honestly reporting 0 entities,
+        // with NO attempt to reach the workspace's ollama LLM provider.
+        let result = pipeline
+            .process(
+                "doc-165-1-01",
+                "Ollama must never be reached; only chunk+embed runs here.",
+            )
+            .await
+            .expect("chunk+embed must succeed with no extractor attached");
+        assert!(result.stats.chunk_count > 0);
+        assert!(result.extractions.is_empty());
+        assert_eq!(result.stats.entity_count, 0);
+    }
 }

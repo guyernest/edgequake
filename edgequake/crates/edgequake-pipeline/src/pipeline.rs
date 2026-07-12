@@ -2190,4 +2190,57 @@ mod tests {
         // Should not have lineage (disabled by default)
         assert!(result.lineage.is_none());
     }
+
+    // ========================================================================
+    // 165.1-01 (D-07) — chunk+embed-only: a Pipeline with an embedding provider
+    // but NO extractor attached must never produce extractions, even when
+    // config.enable_entity_extraction/enable_relationship_extraction are true
+    // (PipelineConfig::default() has both on). The extraction gate at
+    // `process()` is `if let Some(extractor) = &self.extractor`, which is
+    // simply never taken when no extractor is attached.
+    //
+    // This test exercises the Pipeline unit's OWN pre-existing gate behavior
+    // (this file's non-test code is unchanged by 165.1-01 — see the plan's
+    // `files_modified` scope). It is a characterization/regression-lock test:
+    // it already passes today, and Task 2 makes the three AppState/processor
+    // pipeline BUILDERS finally rely on this correct gate (by never attaching
+    // an extractor), instead of silently attaching a workspace `llm_provider`
+    // (e.g. "ollama") extractor. The genuine RED→GREEN drivers for Task 2 are
+    // the state.rs and documents.rs tests added alongside this one.
+    // ========================================================================
+    #[tokio::test]
+    async fn test_pipeline_chunk_embed_only_no_extractor_yields_empty_extractions() {
+        let embedding_provider: Arc<dyn EmbeddingProvider> =
+            Arc::new(edgequake_llm::MockProvider::new());
+        let pipeline = Pipeline::default_pipeline().with_embedding_provider(embedding_provider);
+
+        let config = PipelineConfig::default();
+        assert!(
+            config.enable_entity_extraction && config.enable_relationship_extraction,
+            "sanity: extraction flags must be ON so this test proves the extractor-presence \
+             gate, not a config toggle"
+        );
+
+        let content = "Edgequake is a graph database. Neptune stores entities and \
+            relationships. The pipeline chunks documents and embeds them for retrieval.";
+        let result = pipeline
+            .process("doc-165-1-01", content)
+            .await
+            .expect("chunk+embed-only pipeline must succeed with no extractor attached");
+
+        assert!(
+            result.stats.chunk_count > 0,
+            "chunk+embed-only pipeline must still produce chunks"
+        );
+        assert!(
+            result.extractions.is_empty(),
+            "no extractor attached => extractions must be empty, even with extraction flags on"
+        );
+        assert_eq!(result.stats.entity_count, 0);
+        assert_eq!(result.stats.relationship_count, 0);
+        assert!(
+            result.chunks.iter().all(|c| c.embedding.is_some()),
+            "chunks must still be embedded (D-08 keeps embedding_*)"
+        );
+    }
 }
