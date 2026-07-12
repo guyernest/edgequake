@@ -836,6 +836,194 @@ async fn delete_document_for_reingestion(
     Ok(true)
 }
 
+// ============================================================================
+// Phase 165-04 — real reprocess (replaces the `run_resume_stub` no-op)
+// ============================================================================
+
+/// Maximum concurrent `pipeline.process` invocations across BOTH the upload
+/// auto-processing path and the batch resume-all reprocess path.
+///
+/// ONE shared rate-limit budget, TWO entry points (REVIEW-165-04-HIGH, Gemini): a
+/// re-run of ~34 near-simultaneous docs cannot saturate LLM/embedding TPM/RPM limits.
+/// `resume_all_documents` bounds its buffered stream by this same const so the batch
+/// and upload paths draw from a single budget.
+pub(crate) const REPROCESS_MAX_CONCURRENCY: usize = 3;
+
+/// Process-wide semaphore bounding reprocess concurrency to
+/// [`REPROCESS_MAX_CONCURRENCY`]. Acquired inside [`reprocess_document_from_s3`] before
+/// every `pipeline.process`, so the upload path, the single-document resume, and the
+/// batch resume-all all share one budget.
+pub(crate) static REPROCESS_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(REPROCESS_MAX_CONCURRENCY);
+
+/// Outcome of a successful [`reprocess_document_from_s3`] call.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReprocessOutcome {
+    /// Number of chunks produced (and persisted) by the pipeline.
+    pub chunk_count: usize,
+    /// Total entities extracted across all chunks.
+    pub entity_count: usize,
+    /// Total relationships extracted across all chunks.
+    pub relationship_count: usize,
+}
+
+/// Real reprocess: read the uploaded bytes from S3, run the chunk+extract pipeline, and
+/// write HONEST terminal metadata (`completed` with counts, or `failed` with the error).
+///
+/// This REPLACES the Phase-33 `run_resume_stub` no-op (which flipped status labels and did
+/// ZERO chunk/extract/embed work). It is the single reprocess unit shared by:
+/// - the upload auto-processing path (approved-schema upload — the NORMAL path, D-09/D-12),
+/// - the single-document resume handler (`resume_document`),
+/// - the batch `resume_all_documents` force / awaiting_schema loop.
+///
+/// # Content source (T-165-04-DATA)
+///
+/// Content is read from S3 raw_docs (`raw_doc_key` in metadata — the authoritative uploaded
+/// bytes), NEVER the `{doc_id}-content` KV key (the S3-first upload path never populates it).
+///
+/// # Idempotency (D-10)
+///
+/// Prior chunks (`{document_id}-chunk-*`) and per-document graph/vector data are purged before
+/// re-running, so a re-run REPLACES prior chunks/extractions rather than duplicating them.
+///
+/// # Failures are honest
+///
+/// On pipeline error the document is marked `status=failed` with the error string — never a
+/// false `completed` (that was the stub's lie).
+pub(crate) async fn reprocess_document_from_s3(
+    state: &AppState,
+    workspace_id: &str,
+    document_id: &str,
+    metadata: &serde_json::Value,
+) -> Result<ReprocessOutcome, ApiError> {
+    let metadata_key = format!("{}-metadata", document_id);
+
+    // 1. Resolve the raw-doc S3 key from metadata (S3-first upload writes `raw_doc_key`).
+    let raw_doc_key = metadata
+        .get("raw_doc_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::Internal(format!(
+                "Document {} has no raw_doc_key in metadata — cannot reprocess",
+                document_id
+            ))
+        })?
+        .to_string();
+
+    // 2. Read the authoritative bytes from S3 (NOT the {doc_id}-content KV key).
+    let content_bytes = state.raw_docs.get_object(&raw_doc_key).await.map_err(|e| {
+        ApiError::Internal(format!(
+            "Failed to read raw doc {} from S3 for reprocess: {}",
+            raw_doc_key, e
+        ))
+    })?;
+    let content = String::from_utf8(content_bytes).map_err(|e| {
+        ApiError::Internal(format!("Raw doc {} is not valid UTF-8: {}", raw_doc_key, e))
+    })?;
+
+    // 3. Idempotency (D-10): purge prior chunks + per-document graph/vector data so a
+    //    re-run REPLACES rather than duplicates.
+    let vector_storage = get_workspace_vector_storage_strict(state, workspace_id)
+        .await
+        .ok();
+    if let Err(e) =
+        cleanup_document_graph_data(document_id, &state.graph_storage, vector_storage.as_ref()).await
+    {
+        warn!(
+            document_id = %document_id,
+            error = %e,
+            "reprocess: failed to clean prior graph data, continuing"
+        );
+    }
+    let all_keys = state.kv_storage.keys().await?;
+    let chunk_prefix = format!("{}-chunk-", document_id);
+    let chunk_keys: Vec<String> = all_keys
+        .into_iter()
+        .filter(|k| k.starts_with(&chunk_prefix))
+        .collect();
+    if !chunk_keys.is_empty() {
+        state.kv_storage.delete(&chunk_keys).await?;
+    }
+
+    // 4. Bound concurrent LLM/embedding work (shared budget across upload + batch paths).
+    let _permit = REPROCESS_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| ApiError::Internal(format!("reprocess semaphore closed: {}", e)))?;
+
+    // 5. Real chunk+extract via the workspace pipeline.
+    let pipeline = state.create_workspace_pipeline(workspace_id).await;
+    match pipeline.process(document_id, &content).await {
+        Ok(result) => {
+            let entity_count: usize = result.extractions.iter().map(|e| e.entities.len()).sum();
+            let relationship_count: usize = result
+                .extractions
+                .iter()
+                .map(|e| e.relationships.len())
+                .sum();
+            let chunk_count = result.chunks.len();
+
+            let mut final_metadata = state
+                .kv_storage
+                .get_by_id(&metadata_key)
+                .await?
+                .unwrap_or_else(|| metadata.clone());
+            if let Some(obj) = final_metadata.as_object_mut() {
+                obj.insert("status".to_string(), serde_json::json!("completed"));
+                obj.insert("chunk_count".to_string(), serde_json::json!(chunk_count));
+                obj.insert("entity_count".to_string(), serde_json::json!(entity_count));
+                obj.insert(
+                    "relationship_count".to_string(),
+                    serde_json::json!(relationship_count),
+                );
+                // Clear any prior failure markers now that the doc completed.
+                obj.remove("error");
+                obj.remove("error_message");
+                obj.insert(
+                    "updated_at".to_string(),
+                    serde_json::json!(Utc::now().to_rfc3339()),
+                );
+            }
+            state
+                .kv_storage
+                .upsert(&[(metadata_key, final_metadata)])
+                .await?;
+
+            Ok(ReprocessOutcome {
+                chunk_count,
+                entity_count,
+                relationship_count,
+            })
+        }
+        Err(e) => {
+            // Honest failure: mark failed (NOT a false completed — the stub's lie).
+            let mut fail_metadata = state
+                .kv_storage
+                .get_by_id(&metadata_key)
+                .await?
+                .unwrap_or_else(|| metadata.clone());
+            if let Some(obj) = fail_metadata.as_object_mut() {
+                obj.insert("status".to_string(), serde_json::json!("failed"));
+                obj.insert("error".to_string(), serde_json::json!(e.to_string()));
+                obj.insert("error_message".to_string(), serde_json::json!(e.to_string()));
+                obj.insert(
+                    "updated_at".to_string(),
+                    serde_json::json!(Utc::now().to_rfc3339()),
+                );
+            }
+            let _ = state
+                .kv_storage
+                .upsert(&[(metadata_key, fail_metadata)])
+                .await;
+            Err(ApiError::Internal(format!(
+                "Reprocess pipeline failed for document {}: {}",
+                document_id, e
+            )))
+        }
+    }
+}
+
 /// Upload a document for processing.
 ///
 /// # Implements
@@ -1051,22 +1239,58 @@ pub async fn upload_document(
     // (the row was just written above, so no KV read-back is needed).
     doc_metadata.insert("status".to_string(), serde_json::json!(gate_status));
     doc_metadata.insert("updated_at".to_string(), serde_json::json!(Utc::now().to_rfc3339()));
+    let meta_val = serde_json::Value::Object(doc_metadata.clone());
     state
         .kv_storage
         .upsert(&[(doc_metadata_key, serde_json::Value::Object(doc_metadata))])
         .await?;
 
+    // Phase 165-04 UPLOAD AUTO-PROCESSING (D-09/D-12, REVIEW-165-04-HIGH, Codex):
+    // When the workspace schema is ALREADY approved the gate resolves to "extracting".
+    // Previously the doc landed at extracting/chunk_count=0 and NEVER entered processing.
+    // Now it chunks+extracts automatically on the NORMAL path (force is a RECOVERY lever,
+    // NOT this path) via the same shared reprocess routine as resume. This runs
+    // synchronously inside the upload request (Lambda) — the ENQUEUE/task_queue path does
+    // not reliably drain to completion in the request Lambda, which is the very wedge this
+    // plan clears. Concurrency is bounded by the shared REPROCESS_SEMAPHORE.
+    let (final_status, chunk_count, entity_count, relationship_count) = if gate_status
+        == "extracting"
+    {
+        match reprocess_document_from_s3(&state, &workspace_id_for_storage, &document_id, &meta_val)
+            .await
+        {
+            Ok(outcome) => (
+                "completed".to_string(),
+                Some(outcome.chunk_count),
+                Some(outcome.entity_count),
+                Some(outcome.relationship_count),
+            ),
+            Err(e) => {
+                warn!(
+                    document_id = %document_id,
+                    error = %e,
+                    "upload auto-processing failed; document marked failed"
+                );
+                // reprocess already wrote status=failed; report it honestly.
+                ("failed".to_string(), None, None, None)
+            }
+        }
+    } else {
+        // Not approved yet — parked at awaiting_schema (or the gate's status).
+        (gate_status.to_string(), None, None, None)
+    };
+
     Ok((
         StatusCode::CREATED,
         Json(UploadDocumentResponse {
             document_id,
-            status: gate_status.to_string(),
+            status: final_status,
             task_id: None,
             track_id,
             duplicate_of: None,
-            chunk_count: None,
-            entity_count: None,
-            relationship_count: None,
+            chunk_count,
+            entity_count,
+            relationship_count,
             cost: None,
         }),
     ))
@@ -4634,31 +4858,21 @@ pub async fn resume_document(
                 ));
             }
 
-            // CAS succeeded: run the extraction stub (awaiting_schema→extracting→completed).
-            // Construct a DocumentTaskProcessor from AppState fields (no `processor` field
-            // on AppState — build one per-call for the stub; it is stateless for our use).
-            let processor = crate::processor::DocumentTaskProcessor::new(
-                Arc::clone(&state.pipeline),
-                Arc::clone(&state.llm_provider),
-                Arc::clone(&state.kv_storage),
-                Arc::clone(&state.vector_storage),
-                Arc::clone(&state.vector_registry),
-                Arc::clone(&state.graph_storage),
-                state.pipeline_state.clone(),
-            );
-            processor
-                .run_resume_stub(&document_id)
-                .await
-                .map_err(|e| {
-                    ApiError::Internal(format!("Resume stub failed for document {}: {}", document_id, e))
-                })?;
+            // CAS succeeded: run the REAL reprocess (Phase 165-04 — replaces run_resume_stub).
+            // Reads the uploaded bytes from S3, runs chunk+extract, writes honest terminal
+            // metadata (completed with counts, or failed). Idempotent (D-10).
+            let outcome =
+                reprocess_document_from_s3(&state, workspace_id_str, &document_id, &meta).await?;
 
             Ok((
                 StatusCode::OK,
                 Json(ResumeDocumentResponse {
                     document_id,
                     status: "completed".to_string(),
-                    message: "Document resumed and stub extraction completed".to_string(),
+                    message: format!(
+                        "Document resumed: {} chunks, {} entities, {} relationships",
+                        outcome.chunk_count, outcome.entity_count, outcome.relationship_count
+                    ),
                 }),
             ))
         }
@@ -5534,6 +5748,276 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "no document may be deleted without workspace context (fail-closed)"
+        );
+    }
+
+    // =========================================================================
+    // Phase 165-04 — real reprocess (replaces run_resume_stub) tests
+    // =========================================================================
+
+    /// New in-memory AppState with an EXTRACTOR-FREE pipeline.
+    ///
+    /// Offline, the mock LLM cannot return parseable entity-extraction JSON, so the default
+    /// `new_memory` pipeline (which wires an `LLMExtractor`) fails the extraction step. These
+    /// tests exercise the DETERMINISTIC unit — chunking (chunk_count>0), idempotent replace,
+    /// and the S3 content source. Real entity extraction runs against a live LLM and is
+    /// proven end-to-end in 165-07's D-12/D-13 clean re-run.
+    async fn new_memory_state_no_extractor() -> crate::state::AppState {
+        let mut state = crate::state::AppState::new_memory(None::<String>).await;
+        state.pipeline = std::sync::Arc::new(edgequake_pipeline::Pipeline::default_pipeline());
+        state
+    }
+
+    /// Seed a document as the S3-first upload path leaves it: raw bytes in raw_docs
+    /// (keyed by `raw_doc_key`) + a metadata row carrying `raw_doc_key` + `workspace_id`.
+    async fn seed_uploaded_doc(
+        state: &crate::state::AppState,
+        workspace_id: &str,
+        document_id: &str,
+        status: &str,
+        content: &str,
+    ) -> String {
+        let raw_doc_key = format!("tenant/{}/default/{}/doc.md", workspace_id, document_id);
+        state
+            .raw_docs
+            .put_bytes(&raw_doc_key, content.as_bytes().to_vec(), "text/markdown")
+            .await
+            .expect("seed raw_docs put_bytes must succeed (in-memory)");
+        state
+            .kv_storage
+            .upsert(&[(
+                format!("{}-metadata", document_id),
+                serde_json::json!({
+                    "id": document_id,
+                    "status": status,
+                    "workspace_id": workspace_id,
+                    "raw_doc_key": raw_doc_key,
+                    "chunk_count": 0,
+                }),
+            )])
+            .await
+            .unwrap();
+        raw_doc_key
+    }
+
+    fn reprocess_test_content() -> String {
+        // A few paragraphs so the chunker yields at least one chunk deterministically.
+        "# Graph RAG\n\nEdgequake is a graph database. Neptune stores the graph.\n\n\
+         The pipeline chunks a document, extracts entities and relationships, and \
+         embeds the chunks. S3 holds the raw bytes as the authoritative record.\n\n\
+         A workspace scopes a tenant's documents and schema."
+            .to_string()
+    }
+
+    /// Real reprocess produces real chunks (chunk_count>0) and marks the doc completed —
+    /// NOT a label flip (the run_resume_stub lie). Replaces the deleted
+    /// `test_resume_stub_walks_ledger`.
+    #[tokio::test]
+    async fn test_reprocess_from_s3_produces_real_chunks() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-doc-1";
+        seed_uploaded_doc(&state, &ws, doc_id, "extracting", &reprocess_test_content()).await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("reprocess must succeed");
+
+        assert!(
+            outcome.chunk_count > 0,
+            "reprocess must produce real chunks, got {}",
+            outcome.chunk_count
+        );
+        let final_meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_meta["status"], "completed", "status must be completed");
+        assert!(
+            final_meta["chunk_count"].as_u64().unwrap_or(0) > 0,
+            "metadata chunk_count must be > 0 after real reprocess"
+        );
+    }
+
+    /// Idempotency (D-10): a second reprocess REPLACES chunks — chunk_count does not double.
+    #[tokio::test]
+    async fn test_reprocess_is_idempotent_chunks_do_not_double() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-idem";
+        seed_uploaded_doc(&state, &ws, doc_id, "extracting", &reprocess_test_content()).await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let first = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("first reprocess must succeed");
+        // Re-read metadata (now status=completed with counts) and reprocess again.
+        let meta2 = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = reprocess_document_from_s3(&state, &ws, doc_id, &meta2)
+            .await
+            .expect("second reprocess must succeed");
+
+        assert_eq!(
+            first.chunk_count, second.chunk_count,
+            "re-running reprocess must REPLACE chunks, not double them"
+        );
+    }
+
+    /// D-10 EXACT semantics (REVIEW-165-04-HIGH): reprocess re-runs an already-COMPLETED
+    /// doc, replacing its chunks idempotently — it is not skipped for being completed.
+    #[tokio::test]
+    async fn test_reprocess_completed_doc_replaces_idempotently() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-completed";
+        // Seed as an already-completed doc with a stale, inflated chunk_count.
+        let raw_doc_key =
+            seed_uploaded_doc(&state, &ws, doc_id, "completed", &reprocess_test_content()).await;
+        let _ = raw_doc_key;
+        state
+            .kv_storage
+            .upsert(&[(
+                format!("{}-metadata", doc_id),
+                serde_json::json!({
+                    "id": doc_id,
+                    "status": "completed",
+                    "workspace_id": ws,
+                    "raw_doc_key": format!("tenant/{}/default/{}/doc.md", ws, doc_id),
+                    "chunk_count": 999,
+                }),
+            )])
+            .await
+            .unwrap();
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("reprocess of a completed doc must succeed (D-10)");
+
+        assert!(outcome.chunk_count > 0, "must produce real chunks");
+        let final_meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_meta["chunk_count"].as_u64().unwrap(),
+            outcome.chunk_count as u64,
+            "chunk_count must reflect the real re-run, replacing the stale 999"
+        );
+        assert_ne!(
+            final_meta["chunk_count"].as_u64().unwrap(),
+            999,
+            "the stale inflated chunk_count must be replaced, not kept"
+        );
+    }
+
+    /// Content is sourced from S3 raw_docs, NOT the {doc_id}-content KV key (which the
+    /// S3-first upload path never populates). We seed a DIFFERENT {doc_id}-content value
+    /// and prove reprocess ignores it (chunks reflect the S3 bytes).
+    #[tokio::test]
+    async fn test_reprocess_reads_from_s3_not_content_kv() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-s3-source";
+        seed_uploaded_doc(&state, &ws, doc_id, "extracting", &reprocess_test_content()).await;
+        // A decoy {doc_id}-content KV row that must be IGNORED.
+        state
+            .kv_storage
+            .upsert(&[(format!("{}-content", doc_id), serde_json::json!(""))])
+            .await
+            .unwrap();
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("reprocess must read from S3, not the empty {doc_id}-content KV key");
+        assert!(
+            outcome.chunk_count > 0,
+            "chunks must come from the S3 bytes, not the empty content KV decoy"
+        );
+    }
+
+    /// Missing raw_doc_key is an honest error (cannot invent content), NOT a false completed.
+    #[tokio::test]
+    async fn test_reprocess_missing_raw_doc_key_errors() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "reprocess-no-key";
+        let meta = serde_json::json!({
+            "id": doc_id,
+            "status": "extracting",
+            "workspace_id": ws,
+        });
+        let err = reprocess_document_from_s3(&state, &ws, doc_id, &meta).await;
+        assert!(err.is_err(), "missing raw_doc_key must error, not fake success");
+    }
+
+    /// UPLOAD AUTO-PROCESSING (REVIEW-165-04-HIGH, Codex): a doc uploaded into a workspace
+    /// whose schema is already APPROVED reaches chunk_count>0 on the NORMAL path, WITHOUT a
+    /// manual force. This drives the exact shared routine the upload approved-schema branch
+    /// invokes (`reprocess_document_from_s3`) on metadata shaped like an approved upload
+    /// (status=extracting). `upload_auto`-prefixed so `cargo test documents::` catches it.
+    #[tokio::test]
+    async fn upload_auto_processing_reaches_chunk_count_without_force() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "upload-auto-doc";
+        // Shape mirrors upload_document's approved branch: gate resolved to "extracting".
+        seed_uploaded_doc(&state, &ws, doc_id, "extracting", &reprocess_test_content()).await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws, doc_id, &meta)
+            .await
+            .expect("approved-schema upload must auto-process");
+
+        assert!(
+            outcome.chunk_count > 0,
+            "approved-schema upload must reach chunk_count>0 without a manual force"
+        );
+        let final_meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_meta["status"], "completed",
+            "auto-processed upload must land at completed, not stuck at extracting/chunk_count=0"
         );
     }
 }

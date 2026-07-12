@@ -177,6 +177,13 @@ impl RawDocsReader for InMemoryRawDocsReader {
 pub struct RawDocsStorage {
     s3_client: S3Client,
     bucket: String,
+    /// In-memory object store used ONLY when `bucket` is empty (unit-test / in-memory path).
+    ///
+    /// Phase 165-04: `put_bytes` / `get_object` / `delete_object` round-trip through this
+    /// map when there is no real bucket, so the S3-sourced reprocess path
+    /// (`reprocess_document_from_s3`) is unit-testable end-to-end without a live S3 bucket.
+    /// The real S3 path (non-empty bucket) is completely unchanged.
+    mem: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
 impl RawDocsStorage {
@@ -188,7 +195,11 @@ impl RawDocsStorage {
     pub async fn new(bucket: String) -> Self {
         let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
         let s3_client = S3Client::new(&aws_config);
-        Self { s3_client, bucket }
+        Self {
+            s3_client,
+            bucket,
+            mem: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     /// Validate a single S3 key segment (namespace, filename, workspace).
@@ -355,6 +366,17 @@ impl RawDocsStorage {
     ///
     /// Returns `AwsStorageError::S3Error` on any SDK or body-read error.
     pub async fn get_object(&self, key: &str) -> Result<Vec<u8>, AwsStorageError> {
+        // Phase 165-04: empty bucket → in-memory store (unit-test / in-memory path).
+        if self.bucket.is_empty() {
+            return self
+                .mem
+                .lock()
+                .expect("raw-docs in-memory lock poisoned")
+                .get(key)
+                .cloned()
+                .ok_or_else(|| AwsStorageError::S3Error(format!("in-memory get_object: key not found: {key}")));
+        }
+
         let response = self
             .s3_client
             .get_object()
@@ -395,6 +417,15 @@ impl RawDocsStorage {
     ) -> Result<(), AwsStorageError> {
         use aws_sdk_s3::primitives::ByteStream;
 
+        // Phase 165-04: empty bucket → in-memory store (unit-test / in-memory path).
+        if self.bucket.is_empty() {
+            self.mem
+                .lock()
+                .expect("raw-docs in-memory lock poisoned")
+                .insert(key.to_string(), bytes);
+            return Ok(());
+        }
+
         self.s3_client
             .put_object()
             .bucket(&self.bucket)
@@ -422,6 +453,11 @@ impl RawDocsStorage {
     /// Returns `AwsStorageError::S3Error` on any SDK error.
     pub async fn delete_object(&self, key: &str) -> Result<(), AwsStorageError> {
         if self.bucket.is_empty() {
+            // Phase 165-04: empty bucket → remove from the in-memory store (idempotent).
+            self.mem
+                .lock()
+                .expect("raw-docs in-memory lock poisoned")
+                .remove(key);
             return Ok(());
         }
 
