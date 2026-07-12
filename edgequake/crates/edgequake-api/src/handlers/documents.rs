@@ -1826,6 +1826,344 @@ pub async fn get_document(
     }))
 }
 
+// ============================================================================
+// Phase 165-03 — Shared document full-purge primitive (D-07/D-08)
+// ============================================================================
+
+/// Per-document purge counts returned by [`purge_document`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DocumentPurgeCounts {
+    /// Chunk KV rows deleted for this document.
+    pub chunks_deleted: usize,
+    /// Chunk embeddings deleted from vector storage.
+    pub embeddings_deleted: usize,
+    /// Graph entities removed (no remaining source docs).
+    pub entities_removed: usize,
+    /// Graph entities updated (a source doc removed, others remain).
+    pub entities_updated: usize,
+    /// Graph relationships removed.
+    pub relationships_removed: usize,
+    /// Graph relationships updated.
+    pub relationships_updated: usize,
+}
+
+/// Aggregated counts returned by [`purge_workspace_documents`].
+#[derive(Debug, Default, Clone)]
+pub struct WorkspacePurgeCounts {
+    /// Documents fully purged.
+    pub deleted_count: usize,
+    /// Documents skipped (active processing, or per-doc purge error).
+    pub skipped_count: usize,
+    /// IDs of skipped documents.
+    pub skipped_documents: Vec<String>,
+    /// Total chunk rows deleted across all purged documents.
+    pub total_chunks_deleted: usize,
+    /// Total graph entities removed.
+    pub total_entities_removed: usize,
+    /// Total graph relationships removed.
+    pub total_relationships_removed: usize,
+}
+
+/// Read the STORED content hash of a document out of its metadata.
+///
+/// Phase 165-03 (REVIEW-165-03-HIGH, Codex): the dedup key MUST be computed from the
+/// hash persisted in metadata, NOT by assuming `document_id == sha256`. Different upload
+/// paths persist the hash under `content_hash` (legacy/text upload) or `sha256`
+/// ([`build_uploaded_doc_metadata`], the S3-landing path) — so try `content_hash` first,
+/// then fall back to `sha256`. Returning the wrong / no hash leaves the
+/// `doc:hash:{workspace}:{sha256}` dedup row behind and re-upload is rejected as
+/// `duplicate_processing`.
+fn stored_content_hash(metadata: &serde_json::Value) -> Option<String> {
+    metadata
+        .get("content_hash")
+        .and_then(|v| v.as_str())
+        .or_else(|| metadata.get("sha256").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Full per-document purge primitive (Phase 165-03, D-07/D-08 — "deleted means gone").
+///
+/// Purges, for a SINGLE document, every store that upload wrote:
+/// - the dedup marker `doc:hash:{workspace}:{sha256}` (hash READ FROM METADATA via
+///   [`stored_content_hash`], never assumed from `document_id`) — so re-upload behaves
+///   like a first upload (no `duplicate_processing` rejection);
+/// - the `{id}-metadata` and `{id}-content` KV rows;
+/// - all `{id}-chunk-*` chunk KV rows;
+/// - the raw doc object in S3 (`raw_doc_key` from metadata);
+/// - the derived data DERIVED FROM THIS document — chunk embeddings + graph
+///   entities/relations — via the PER-DOCUMENT store primitives (vector `delete` /
+///   `delete_entity`, graph `delete_node` / `delete_edge` / source-list update).
+///
+/// FORBIDDEN (REVIEW-165-03-HIGH, Gemini): this primitive MUST NEVER call the
+/// workspace-level `clear_workspace` — a single-document delete may not wipe the whole
+/// workspace's vectors/graph. Only [`purge_workspace_documents`] (which is deliberately
+/// deleting ALL of the workspace's documents) operates at workspace scope, and even it
+/// does so by looping this per-document primitive rather than a blanket clear.
+///
+/// `all_keys` is the caller's KV-key snapshot (so a batch caller lists keys only once).
+/// Store-level failures are logged and skipped (best-effort) so one wedged store does not
+/// abort the whole purge; the KV/dedup deletes are the load-bearing guarantee.
+async fn purge_document(
+    state: &AppState,
+    workspace_id: &str,
+    document_id: &str,
+    metadata: &serde_json::Value,
+    all_keys: &[String],
+) -> Result<DocumentPurgeCounts, ApiError> {
+    // Local copy of the source-doc extraction helper (matches delete_document's semantics:
+    // JSON `source_ids` array, falling back to pipe-separated `source_id`).
+    fn extract_source_docs(
+        properties: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Vec<String> {
+        if let Some(source_ids) = properties.get("source_ids") {
+            if let Some(arr) = source_ids.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
+        }
+        if let Some(source_id) = properties.get("source_id").and_then(|v| v.as_str()) {
+            return source_id.split('|').map(|s| s.to_string()).collect();
+        }
+        Vec::new()
+    }
+
+    let mut counts = DocumentPurgeCounts::default();
+
+    let chunk_prefix = format!("{}-chunk-", document_id);
+    let chunk_ids: Vec<String> = all_keys
+        .iter()
+        .filter(|k| k.starts_with(&chunk_prefix))
+        .cloned()
+        .collect();
+    let metadata_key = format!("{}-metadata", document_id);
+    let content_key = format!("{}-content", document_id);
+    let has_metadata = all_keys.iter().any(|k| k == &metadata_key);
+    let has_content = all_keys.iter().any(|k| k == &content_key);
+
+    counts.chunks_deleted = chunk_ids.len();
+
+    // --- Derived data (1/2): chunk embeddings via the PER-DOCUMENT vector primitive.
+    // WHY-OODA223: STRICT workspace storage — never a silent global fallback.
+    let workspace_vector_storage =
+        get_workspace_vector_storage_strict(state, workspace_id).await?;
+    if !chunk_ids.is_empty() {
+        if let Err(e) = workspace_vector_storage.delete(&chunk_ids).await {
+            tracing::warn!(document_id = %document_id, error = %e, "Failed to delete chunk embeddings (continuing)");
+        } else {
+            counts.embeddings_deleted += chunk_ids.len();
+        }
+    }
+
+    // --- Derived data (2/2): graph entities/relations DERIVED from this document.
+    // Per-document source-removal cascade (NEVER clear_workspace): an entity/edge that
+    // still has OTHER source docs is updated, not deleted.
+    let all_nodes = state.graph_storage.get_all_nodes().await?;
+    for node in all_nodes {
+        let sources = extract_source_docs(&node.properties);
+        if sources.is_empty() {
+            continue;
+        }
+        let remaining_sources: Vec<String> = sources
+            .iter()
+            .filter(|s| {
+                !s.starts_with(&chunk_prefix) && s.as_str() != document_id && !s.starts_with(document_id)
+            })
+            .cloned()
+            .collect();
+        if remaining_sources.is_empty() {
+            state.graph_storage.delete_node(&node.id).await?;
+            let _ = workspace_vector_storage.delete_entity(&node.id).await;
+            counts.entities_removed += 1;
+        } else if remaining_sources.len() < sources.len() {
+            let mut updated_props = node.properties.clone();
+            updated_props.insert("source_ids".to_string(), serde_json::json!(remaining_sources));
+            state.graph_storage.upsert_node(&node.id, updated_props).await?;
+            counts.entities_updated += 1;
+        }
+    }
+
+    let all_edges = state.graph_storage.get_all_edges().await?;
+    let existing_nodes = state.graph_storage.get_all_nodes().await?;
+    let existing_node_ids: std::collections::HashSet<String> =
+        existing_nodes.iter().map(|n| n.id.clone()).collect();
+    for edge in all_edges {
+        let is_orphaned =
+            !existing_node_ids.contains(&edge.source) || !existing_node_ids.contains(&edge.target);
+        if is_orphaned {
+            state.graph_storage.delete_edge(&edge.source, &edge.target).await?;
+            counts.relationships_removed += 1;
+            continue;
+        }
+        let sources = extract_source_docs(&edge.properties);
+        if sources.is_empty() {
+            continue;
+        }
+        let remaining_sources: Vec<String> = sources
+            .iter()
+            .filter(|s| {
+                !s.starts_with(&chunk_prefix) && s.as_str() != document_id && !s.starts_with(document_id)
+            })
+            .cloned()
+            .collect();
+        if remaining_sources.is_empty() {
+            state.graph_storage.delete_edge(&edge.source, &edge.target).await?;
+            counts.relationships_removed += 1;
+        } else if remaining_sources.len() < sources.len() {
+            let mut updated_props = edge.properties.clone();
+            updated_props.insert("source_ids".to_string(), serde_json::json!(remaining_sources));
+            state
+                .graph_storage
+                .upsert_edge(&edge.source, &edge.target, updated_props)
+                .await?;
+            counts.relationships_updated += 1;
+        }
+    }
+
+    // --- KV rows: chunks + metadata + content + dedup marker.
+    let mut keys_to_delete: Vec<String> = chunk_ids.clone();
+    if has_metadata {
+        keys_to_delete.push(metadata_key);
+    }
+    if has_content {
+        keys_to_delete.push(content_key);
+    }
+    // Dedup marker — hash READ FROM METADATA (REVIEW-165-03-HIGH), NOT document_id.
+    if let Some(content_hash) = stored_content_hash(metadata) {
+        let hash_key = ContentHasher::workspace_hash_key(workspace_id, &content_hash);
+        tracing::debug!(
+            hash_key = %hash_key,
+            document_id = %document_id,
+            "Purging dedup marker so re-upload behaves like first upload"
+        );
+        keys_to_delete.push(hash_key);
+    }
+    if let Err(e) = state.kv_storage.delete(&keys_to_delete).await {
+        tracing::warn!(document_id = %document_id, error = %e, "Failed to delete document KV rows");
+    }
+
+    // --- Raw doc in S3 (idempotent DeleteObject; best-effort).
+    if let Some(raw_doc_key) = metadata.get("raw_doc_key").and_then(|v| v.as_str()) {
+        if !raw_doc_key.is_empty() {
+            if let Err(e) = state.raw_docs.delete_object(raw_doc_key).await {
+                tracing::warn!(
+                    document_id = %document_id,
+                    raw_doc_key = %raw_doc_key,
+                    error = %e,
+                    "Failed to delete raw doc from S3 (continuing)"
+                );
+            }
+        }
+    }
+
+    Ok(counts)
+}
+
+/// Batch full-purge of EVERY document in `workspace_id` (Phase 165-03).
+///
+/// The shared workspace-level purge primitive — ONE implementation, TWO callers
+/// (REVIEW-165-02/03-HIGH, Codex): [`delete_all_documents`] (workspace-scoped bulk
+/// clear) and `delete_workspace` (workspaces.rs cascade, wired at the 165-02 seam).
+///
+/// Loops [`purge_document`] over the workspace's documents, skipping any doc still in
+/// active processing (unless stuck > 1h at ~100%). Because it purges derived data
+/// per-document, it never needs the workspace-level `clear_workspace` shortcut — the
+/// single-doc `clear_workspace` prohibition therefore holds even on the delete-all path.
+pub async fn purge_workspace_documents(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<WorkspacePurgeCounts, ApiError> {
+    let all_keys = state.kv_storage.keys().await?;
+    let metadata_keys: Vec<String> = all_keys
+        .iter()
+        .filter(|k| k.ends_with("-metadata"))
+        .cloned()
+        .collect();
+
+    let mut counts = WorkspacePurgeCounts::default();
+    let stuck_threshold_secs = 3600; // 1 hour
+
+    for metadata_key in &metadata_keys {
+        let document_id = metadata_key.trim_end_matches("-metadata").to_string();
+
+        let metadata = match state.kv_storage.get_by_id(metadata_key).await {
+            Ok(Some(m)) => m,
+            _ => continue, // no metadata row → nothing to purge under this key
+        };
+
+        // Workspace scope filter: only purge documents in THIS workspace. A doc in
+        // workspace B is invisible to a delete-all scoped to workspace A.
+        let doc_workspace = metadata
+            .get("workspace_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        if doc_workspace != workspace_id {
+            continue;
+        }
+
+        let status = metadata
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        // Skip docs actively being processed (unless stuck) — preserves the existing
+        // bulk-delete safety guard against racing a live ingestion.
+        let updated_at_opt = metadata
+            .get("updated_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let stage_progress_opt = metadata.get("stage_progress").and_then(|v| v.as_f64());
+        let is_stuck = if status == "pending" || status == "processing" {
+            if let Some(updated_at) = updated_at_opt {
+                let age_secs = (Utc::now() - updated_at).num_seconds();
+                let high_progress = stage_progress_opt.map(|p| p >= 0.99).unwrap_or(false);
+                age_secs > stuck_threshold_secs && high_progress
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if (status == "pending" || status == "processing") && !is_stuck {
+            counts.skipped_count += 1;
+            counts.skipped_documents.push(document_id.clone());
+            continue;
+        }
+
+        match purge_document(state, workspace_id, &document_id, &metadata, &all_keys).await {
+            Ok(pc) => {
+                counts.deleted_count += 1;
+                counts.total_chunks_deleted += pc.chunks_deleted;
+                counts.total_entities_removed += pc.entities_removed;
+                counts.total_relationships_removed += pc.relationships_removed;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    document_id = %document_id,
+                    error = %e,
+                    "Failed to purge document during workspace purge (continuing)"
+                );
+                counts.skipped_count += 1;
+                counts.skipped_documents.push(document_id.clone());
+            }
+        }
+    }
+
+    tracing::info!(
+        workspace_id = %workspace_id,
+        deleted = counts.deleted_count,
+        skipped = counts.skipped_count,
+        chunks = counts.total_chunks_deleted,
+        "Workspace document purge complete"
+    );
+
+    Ok(counts)
+}
+
 /// Delete a document by ID.
 #[utoipa::path(
     delete,
@@ -1868,32 +2206,30 @@ pub async fn delete_document(
     }
 
     // SPEC-033: Get workspace_id from document metadata for vector storage isolation
-    // OODA-02: Also check document status for safe deletion
-    // OODA-90: Extract content_hash for hash key cleanup
-    let (workspace_id_for_storage, document_status, content_hash_opt) = if has_metadata {
-        if let Ok(Some(metadata)) = state.kv_storage.get_by_id(&metadata_key).await {
-            let workspace = metadata
-                .get("workspace_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "default".to_string());
-            let status = metadata
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            // OODA-90: Extract content hash for duplicate detection key cleanup
-            let content_hash = metadata
-                .get("content_hash")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            (workspace, status, content_hash)
-        } else {
-            ("default".to_string(), "unknown".to_string(), None)
-        }
+    // OODA-02: Also check document status for safe deletion.
+    // Phase 165-03: hold the full metadata value — purge_document reads the STORED hash
+    // (content_hash/sha256) and raw_doc_key from it (no document_id==sha256 assumption).
+    let metadata_value: serde_json::Value = if has_metadata {
+        state
+            .kv_storage
+            .get_by_id(&metadata_key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(serde_json::Value::Null)
     } else {
-        ("default".to_string(), "unknown".to_string(), None)
+        serde_json::Value::Null
     };
+    let workspace_id_for_storage = metadata_value
+        .get("workspace_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "default".to_string());
+    let document_status = metadata_value
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
 
     // OODA-02: Safety check - prevent deletion of documents that are still being processed
     // WHY: Deleting a document while it's being processed can cause:
@@ -1955,216 +2291,23 @@ pub async fn delete_document(
         }
     }
 
-    // SPEC-028: Collect chunk IDs for vector storage deletion
-    // Clone chunk_ids before workspace_vector_storage operations
-    let keys_to_delete_for_vectors: Vec<String> = chunk_ids.clone();
+    // Phase 165-03: delegate the full per-document purge to the shared primitive
+    // (dedup marker + metadata + content + chunks + raw doc S3 + derived data). This
+    // is the SAME primitive delete_all_documents / delete_workspace use — one purge
+    // implementation, several callers. It NEVER calls clear_workspace (a single-doc
+    // delete must not wipe the workspace — REVIEW-165-03-HIGH, Gemini).
+    let purge_counts =
+        purge_document(&state, &workspace_id_for_storage, &document_id, &metadata_value, &keys).await?;
 
-    // SPEC-033: Get workspace-specific vector storage for deletion
-    // WHY-OODA223: STRICT mode - fail loudly if workspace storage unavailable
-    // to ensure we delete from the correct workspace table, not a fallback
-    let workspace_vector_storage =
-        get_workspace_vector_storage_strict(&state, &workspace_id_for_storage).await?;
-
-    let chunks_deleted = chunk_ids.len();
-    let mut entities_removed = 0usize;
-    let mut entities_updated = 0usize;
-    let mut relationships_removed = 0usize;
-    let mut relationships_updated = 0usize;
-    let mut embeddings_deleted = 0usize;
-
-    // SPEC-028: Delete chunk embeddings from vector storage first
-    // WHY: Chunks are stored with IDs like "doc-xxx-chunk-0", delete them
-    let chunk_embedding_ids: Vec<String> = keys_to_delete_for_vectors.clone();
-    if !chunk_embedding_ids.is_empty() {
-        if let Err(e) = workspace_vector_storage.delete(&chunk_embedding_ids).await {
-            tracing::warn!(
-                document_id = %document_id,
-                error = %e,
-                "Failed to delete chunk embeddings, continuing with graph cleanup"
-            );
-        } else {
-            embeddings_deleted += chunk_embedding_ids.len();
-            tracing::debug!(
-                document_id = %document_id,
-                count = chunk_embedding_ids.len(),
-                "Deleted chunk embeddings"
-            );
-        }
-    }
-
-    // Helper function to extract source documents from node/edge properties
-    // Handles both `source_ids` (JSON array) and `source_id` (pipe-separated string)
-    fn extract_source_docs(
-        properties: &std::collections::HashMap<String, serde_json::Value>,
-    ) -> Vec<String> {
-        // Try source_ids (JSON array) first - this is the current format
-        if let Some(source_ids) = properties.get("source_ids") {
-            if let Some(arr) = source_ids.as_array() {
-                return arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-            }
-        }
-        // Fall back to source_id (pipe-separated string) for backward compatibility
-        if let Some(source_id) = properties.get("source_id").and_then(|v| v.as_str()) {
-            return source_id.split('|').map(|s| s.to_string()).collect();
-        }
-        Vec::new()
-    }
-
-    // Cascade delete: Process graph entities - remove document sources
-    let all_nodes = state.graph_storage.get_all_nodes().await?;
-    for node in all_nodes {
-        let sources = extract_source_docs(&node.properties);
-        if sources.is_empty() {
-            continue;
-        }
-
-        // Filter out sources that belong to this document
-        let remaining_sources: Vec<String> = sources
-            .iter()
-            .filter(|s| {
-                !s.starts_with(&chunk_prefix) && *s != &document_id && !s.starts_with(&document_id)
-            })
-            .cloned()
-            .collect();
-
-        if remaining_sources.is_empty() {
-            // No sources left - delete the entity entirely
-
-            // WHY-OODA01: DO NOT delete edges here!
-            // Edges have their own source_ids tracking and will be processed
-            // independently in the edge processing loop below (line ~1500).
-            // Deleting them here would cause data loss if the edge has other
-            // source documents that are not being deleted.
-            //
-            // Example bug scenario (fixed):
-            //   Document A: "Alice works at Google"
-            //   Document B: "Alice graduated from MIT"
-            //   DELETE Document A:
-            //     - ALICE entity sources: [doc_a, doc_b] → [doc_b] (update)
-            //     - GOOGLE entity sources: [doc_a] → [] (delete entity)
-            //     - OLD BUG: Deleted ALL edges from GOOGLE, including MIT edge!
-            //     - FIXED: Edges are processed separately based on their own sources
-
-            // Delete the node (backend may cascade edges, but we handle explicitly below)
-            state.graph_storage.delete_node(&node.id).await?;
-            // SPEC-033: Use workspace-specific vector storage for entity deletion
-            let _ = workspace_vector_storage.delete_entity(&node.id).await;
-            entities_removed += 1;
-        } else if remaining_sources.len() < sources.len() {
-            // Some sources were removed - update the entity
-            let mut updated_props = node.properties.clone();
-            // Use source_ids (JSON array) format for updates
-            updated_props.insert(
-                "source_ids".to_string(),
-                serde_json::json!(remaining_sources),
-            );
-            state
-                .graph_storage
-                .upsert_node(&node.id, updated_props)
-                .await?;
-            entities_updated += 1;
-        }
-    }
-
-    // Process graph edges - remove document sources
-    // WHY-OODA01: We must also check for orphaned edges (edges connecting to deleted nodes)
-    // This handles the case where a node was deleted above but edges still reference it.
-    let all_edges = state.graph_storage.get_all_edges().await?;
-
-    // Get current node IDs for orphan detection
-    let existing_nodes = state.graph_storage.get_all_nodes().await?;
-    let existing_node_ids: std::collections::HashSet<String> =
-        existing_nodes.iter().map(|n| n.id.clone()).collect();
-
-    for edge in all_edges {
-        // Check if edge is orphaned (connects to deleted node)
-        let is_orphaned =
-            !existing_node_ids.contains(&edge.source) || !existing_node_ids.contains(&edge.target);
-
-        if is_orphaned {
-            // Edge connects to a deleted node - delete it
-            state
-                .graph_storage
-                .delete_edge(&edge.source, &edge.target)
-                .await?;
-            relationships_removed += 1;
-            tracing::debug!(
-                source = %edge.source,
-                target = %edge.target,
-                "Deleted orphaned edge (connects to deleted node)"
-            );
-            continue;
-        }
-
-        let sources = extract_source_docs(&edge.properties);
-        if sources.is_empty() {
-            continue;
-        }
-
-        // Filter out sources that belong to this document
-        let remaining_sources: Vec<String> = sources
-            .iter()
-            .filter(|s| {
-                !s.starts_with(&chunk_prefix) && *s != &document_id && !s.starts_with(&document_id)
-            })
-            .cloned()
-            .collect();
-
-        if remaining_sources.is_empty() {
-            // No sources left - delete the relationship
-            state
-                .graph_storage
-                .delete_edge(&edge.source, &edge.target)
-                .await?;
-            relationships_removed += 1;
-        } else if remaining_sources.len() < sources.len() {
-            // Some sources were removed - update the relationship
-            let mut updated_props = edge.properties.clone();
-            // Use source_ids (JSON array) format for updates
-            updated_props.insert(
-                "source_ids".to_string(),
-                serde_json::json!(remaining_sources),
-            );
-            state
-                .graph_storage
-                .upsert_edge(&edge.source, &edge.target, updated_props)
-                .await?;
-            relationships_updated += 1;
-        }
-    }
-
-    // Collect all keys to delete from KV storage
-    let mut keys_to_delete = keys_to_delete_for_vectors;
-    if has_metadata {
-        keys_to_delete.push(metadata_key);
-    }
-    if has_content {
-        keys_to_delete.push(content_key);
-    }
-
-    // OODA-90: Delete workspace-scoped hash key to allow re-upload of same content
-    // WHY: If we don't delete the hash key, the duplicate detection will still
-    // block uploads of the same content even after the document is deleted.
-    if let Some(content_hash) = content_hash_opt {
-        let hash_key = ContentHasher::workspace_hash_key(&workspace_id_for_storage, &content_hash);
-        keys_to_delete.push(hash_key.clone());
-        tracing::debug!(
-            hash_key = %hash_key,
-            document_id = %document_id,
-            "Adding hash key to deletion list for duplicate detection cleanup"
-        );
-    }
-
-    // Delete all document data from KV storage
-    state.kv_storage.delete(&keys_to_delete).await?;
+    let chunks_deleted = purge_counts.chunks_deleted;
+    let entities_removed = purge_counts.entities_removed;
+    let entities_updated = purge_counts.entities_updated;
+    let relationships_removed = purge_counts.relationships_removed;
+    let relationships_updated = purge_counts.relationships_updated;
 
     tracing::info!(
         document_id = %document_id,
         chunks = chunks_deleted,
-        embeddings_deleted = embeddings_deleted,
         entities_removed = entities_removed,
         entities_updated = entities_updated,
         relationships_removed = relationships_removed,
@@ -2221,215 +2364,49 @@ pub async fn delete_document(
 )]
 pub async fn delete_all_documents(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
 ) -> ApiResult<Json<DeleteAllDocumentsResponse>> {
-    tracing::info!("Bulk delete all documents requested");
-
-    let keys = state.kv_storage.keys().await?;
-
-    // Find all document metadata keys to identify unique documents
-    let metadata_keys: Vec<String> = keys
-        .iter()
-        .filter(|k| k.ends_with("-metadata"))
-        .cloned()
-        .collect();
-
-    let mut deleted_count = 0usize;
-    let mut total_chunks_deleted = 0usize;
-    let mut total_entities_removed = 0usize;
-    let mut total_relationships_removed = 0usize;
-    let mut skipped_count = 0usize;
-    let mut skipped_documents = Vec::new();
-
-    // Define stuck threshold: documents processing for > 1 hour are considered stuck
-    let stuck_threshold_secs = 3600; // 1 hour
-
-    for metadata_key in &metadata_keys {
-        // Extract document_id from metadata key (format: {document_id}-metadata)
-        let document_id = metadata_key.trim_end_matches("-metadata").to_string();
-
-        // Get document status and metadata to check if safe to delete
-        let (status, updated_at_opt, stage_progress_opt) =
-            if let Ok(Some(metadata)) = state.kv_storage.get_by_id(metadata_key).await {
-                let status = metadata
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let updated_at = metadata
-                    .get("updated_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&chrono::Utc));
-                let stage_progress = metadata.get("stage_progress").and_then(|v| v.as_f64());
-                (status, updated_at, stage_progress)
-            } else {
-                ("unknown".to_string(), None, None)
-            };
-
-        // Skip documents that are actively being processed (unless stuck)
-        // A document is considered stuck if:
-        //   - Status is "processing" or "pending"
-        //   - AND updated_at is more than stuck_threshold_secs ago
-        //   - AND stage_progress is 1.0 (100%) or close to it
-        let is_stuck = if status == "pending" || status == "processing" {
-            if let Some(updated_at) = updated_at_opt {
-                let age_secs = (Utc::now() - updated_at).num_seconds();
-                let high_progress = stage_progress_opt.map(|p| p >= 0.99).unwrap_or(false);
-                age_secs > stuck_threshold_secs && high_progress
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if (status == "pending" || status == "processing") && !is_stuck {
-            tracing::debug!(
-                document_id = %document_id,
-                status = %status,
-                "Skipping bulk delete of document with active processing"
+    // Phase 165-03 (D-01/D-03/D-07, REVIEW-165-03-MED): delete_all_documents is
+    // REQUIRED workspace-scoped — the endpoint no longer deletes across the entire KV
+    // store (the pre-existing cross-workspace blast radius, RESEARCH Pitfall 4). The
+    // workspace is derived from TenantContext, NEVER a caller-supplied global scope.
+    //
+    // FAIL-CLOSED (mirrors the list_documents empty-on-missing-context guard): with no
+    // workspace context, return an empty no-op result rather than deleting anything.
+    let workspace_id = match tenant_ctx.workspace_id.as_deref() {
+        Some(ws) if !ws.is_empty() => ws.to_string(),
+        _ => {
+            tracing::warn!(
+                "delete_all_documents called without workspace context — returning empty no-op (fail-closed)"
             );
-            skipped_count += 1;
-            skipped_documents.push(document_id.clone());
-            continue;
+            return Ok(Json(DeleteAllDocumentsResponse {
+                deleted_count: 0,
+                total_chunks_deleted: 0,
+                total_entities_removed: 0,
+                total_relationships_removed: 0,
+                total_pdfs_deleted: 0,
+                skipped_count: 0,
+                skipped_documents: Vec::new(),
+            }));
         }
+    };
 
-        if is_stuck {
-            tracing::info!(
-                document_id = %document_id,
-                status = %status,
-                "Deleting stuck document (>1 hour at 100% progress)"
-            );
-        }
+    tracing::info!(workspace_id = %workspace_id, "Workspace-scoped delete-all documents requested");
 
-        // Attempt to delete this document
-        // We'll use a simplified version that doesn't require workspace isolation
-        // since we're doing a full system clear
-        let chunk_prefix = format!("{}-chunk-", document_id);
-        let chunk_ids: Vec<String> = keys
-            .iter()
-            .filter(|k| k.starts_with(&chunk_prefix))
-            .cloned()
-            .collect();
+    // Shared full-purge primitive (dedup + metadata + content + chunks + raw docs +
+    // derived data), scoped to THIS workspace. One purge implementation, two callers
+    // (this handler + delete_workspace). NO clear_workspace shortcut is taken.
+    let counts = purge_workspace_documents(&state, &workspace_id).await?;
 
-        let content_key = format!("{}-content", document_id);
-
-        // Delete from KV storage - delete takes a slice of strings
-        if !chunk_ids.is_empty() {
-            if let Err(e) = state.kv_storage.delete(&chunk_ids).await {
-                tracing::warn!(document_id = %document_id, error = %e, "Failed to delete chunks");
-            }
-        }
-
-        // Delete metadata key
-        if let Err(e) = state
-            .kv_storage
-            .delete(std::slice::from_ref(metadata_key))
-            .await
-        {
-            tracing::warn!(key = %metadata_key, error = %e, "Failed to delete metadata");
-        }
-
-        // Delete content key
-        if let Err(e) = state
-            .kv_storage
-            .delete(std::slice::from_ref(&content_key))
-            .await
-        {
-            tracing::warn!(key = %content_key, error = %e, "Failed to delete content");
-        }
-
-        // Delete from vector storage (use default storage for bulk operations)
-        if !chunk_ids.is_empty() {
-            if let Err(e) = state.vector_storage.delete(&chunk_ids).await {
-                tracing::warn!(
-                    document_id = %document_id,
-                    error = %e,
-                    "Failed to delete chunk embeddings"
-                );
-            }
-        }
-
-        total_chunks_deleted += chunk_ids.len();
-        deleted_count += 1;
-
-        tracing::debug!(
-            document_id = %document_id,
-            chunks = chunk_ids.len(),
-            "Deleted document in bulk operation"
-        );
-    }
-
-    // Clean up orphaned graph entities (entities with no remaining source documents)
-    // This is a simplified cleanup - full cascade is done per-document for precision
-    let all_nodes = state.graph_storage.get_all_nodes().await?;
-    for node in all_nodes {
-        // Check if node has any source references
-        let has_sources = node
-            .properties
-            .get("source_ids")
-            .and_then(|v| v.as_array())
-            .map(|arr| !arr.is_empty())
-            .unwrap_or(false);
-
-        if !has_sources {
-            // Node has no sources, check source_id too
-            let has_legacy_source = node
-                .properties
-                .get("source_id")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
-
-            if !has_legacy_source {
-                // No sources at all, delete the orphaned entity
-                if let Err(e) = state.graph_storage.delete_node(&node.id).await {
-                    tracing::warn!(node_id = %node.id, error = %e, "Failed to delete orphaned node");
-                } else {
-                    total_entities_removed += 1;
-                }
-            }
-        }
-    }
-
-    // Clean up orphaned edges
-    let all_edges = state.graph_storage.get_all_edges().await?;
-    let remaining_nodes = state.graph_storage.get_all_nodes().await?;
-    let remaining_node_ids: std::collections::HashSet<String> =
-        remaining_nodes.iter().map(|n| n.id.clone()).collect();
-
-    for edge in all_edges {
-        let is_orphaned = !remaining_node_ids.contains(&edge.source)
-            || !remaining_node_ids.contains(&edge.target);
-
-        if is_orphaned {
-            if let Err(e) = state
-                .graph_storage
-                .delete_edge(&edge.source, &edge.target)
-                .await
-            {
-                tracing::warn!(
-                    source = %edge.source,
-                    target = %edge.target,
-                    error = %e,
-                    "Failed to delete orphaned edge"
-                );
-            } else {
-                total_relationships_removed += 1;
-            }
-        }
-    }
-
-    // Clean up PDF documents table
-    // WHY: PDF documents have their own table separate from KV storage
-    // The duplicate detection uses checksum from pdf_documents table, so we must clear it
+    // Clean up this workspace's PDF documents (separate storage; dedup uses their
+    // checksum). Scoped to the workspace — never a global PDF wipe.
     #[allow(unused_mut)] // mut only used when postgres feature is enabled
     let mut total_pdfs_deleted = 0usize;
     #[cfg(feature = "postgres")]
     if let Some(ref pdf_storage) = state.pdf_storage {
-        // List all PDFs (no workspace filter to ensure full cleanup)
+        let workspace_uuid = Uuid::parse_str(&workspace_id).ok();
         let filter = ListPdfFilter {
-            workspace_id: None,
+            workspace_id: workspace_uuid,
             processing_status: None,
             page: Some(1),
             page_size: Some(10000), // Large page size to get all
@@ -2456,23 +2433,24 @@ pub async fn delete_all_documents(
     }
 
     tracing::info!(
-        deleted = deleted_count,
-        skipped = skipped_count,
-        chunks = total_chunks_deleted,
-        entities = total_entities_removed,
-        relationships = total_relationships_removed,
+        workspace_id = %workspace_id,
+        deleted = counts.deleted_count,
+        skipped = counts.skipped_count,
+        chunks = counts.total_chunks_deleted,
+        entities = counts.total_entities_removed,
+        relationships = counts.total_relationships_removed,
         pdfs = total_pdfs_deleted,
         "Bulk delete complete"
     );
 
     Ok(Json(DeleteAllDocumentsResponse {
-        deleted_count,
-        total_chunks_deleted,
-        total_entities_removed,
-        total_relationships_removed,
+        deleted_count: counts.deleted_count,
+        total_chunks_deleted: counts.total_chunks_deleted,
+        total_entities_removed: counts.total_entities_removed,
+        total_relationships_removed: counts.total_relationships_removed,
         total_pdfs_deleted,
-        skipped_count,
-        skipped_documents,
+        skipped_count: counts.skipped_count,
+        skipped_documents: counts.skipped_documents,
     }))
 }
 
@@ -5313,6 +5291,249 @@ mod tests {
         assert_eq!(
             meta["status"], "extracting",
             "Doc must end at extracting after exactly one concurrent CAS"
+        );
+    }
+
+    // =========================================================================
+    // Phase 165-03 — Document full-purge primitive (delete = full purge, D-07/D-08)
+    // =========================================================================
+
+    /// Seed a document's KV rows (metadata + one chunk) and its dedup marker.
+    ///
+    /// `hash_field` is `"content_hash"` (legacy/text upload) or `"sha256"`
+    /// (build_uploaded_doc_metadata / S3-landing path) — exercising both metadata shapes.
+    async fn seed_doc(
+        state: &crate::state::AppState,
+        workspace_id: &str,
+        document_id: &str,
+        hash_field: &str,
+        content_hash: &str,
+    ) {
+        let metadata_key = format!("{}-metadata", document_id);
+        let chunk_key = format!("{}-chunk-0", document_id);
+        let dedup_key = ContentHasher::workspace_hash_key(workspace_id, content_hash);
+        state
+            .kv_storage
+            .upsert(&[
+                (
+                    metadata_key,
+                    serde_json::json!({
+                        "id": document_id,
+                        "status": "completed",
+                        "workspace_id": workspace_id,
+                        hash_field: content_hash,
+                    }),
+                ),
+                (chunk_key, serde_json::json!({ "text": "chunk body" })),
+                (dedup_key, serde_json::json!({ "document_id": document_id })),
+            ])
+            .await
+            .unwrap();
+    }
+
+    /// D-07: purge_document removes the dedup marker, chunk rows, and metadata row —
+    /// re-upload behaves like a first upload. `docA` is deliberately NOT the content
+    /// hash, so this also proves the hash is read FROM METADATA (REVIEW-165-03-HIGH).
+    #[tokio::test]
+    async fn test_purge_document_removes_dedup_chunk_metadata() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "docA";
+        let content_hash = "0123abcd_not_the_id";
+        seed_doc(&state, &ws, doc_id, "content_hash", content_hash).await;
+
+        let dedup_key = ContentHasher::workspace_hash_key(&ws, content_hash);
+        assert!(
+            state.kv_storage.get_by_id(&dedup_key).await.unwrap().is_some(),
+            "dedup marker must exist before delete"
+        );
+
+        let all_keys = state.kv_storage.keys().await.unwrap();
+        let metadata = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        purge_document(&state, &ws, doc_id, &metadata, &all_keys)
+            .await
+            .expect("purge_document must succeed");
+
+        assert!(
+            state.kv_storage.get_by_id(&dedup_key).await.unwrap().is_none(),
+            "dedup marker must be purged so re-upload is not rejected as duplicate_processing"
+        );
+        assert!(
+            state
+                .kv_storage
+                .get_by_id(&format!("{}-chunk-0", doc_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "chunk row must be purged"
+        );
+        assert!(
+            state
+                .kv_storage
+                .get_by_id(&format!("{}-metadata", doc_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "metadata row must be purged"
+        );
+    }
+
+    /// REVIEW-165-03-HIGH (Codex): when the hash is stored under `sha256`
+    /// (build_uploaded_doc_metadata field) and document_id != sha256, the dedup marker
+    /// is STILL purged — proving the hash is metadata-sourced, not assumed from the id.
+    #[tokio::test]
+    async fn test_purge_document_dedup_uses_metadata_sha256_not_id() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        let doc_id = "doc-xyz"; // deliberately NOT the sha256
+        let content_hash = "deadbeef_stored_hash";
+        seed_doc(&state, &ws, doc_id, "sha256", content_hash).await;
+
+        // Sanity: a naive document_id==sha256 assumption would compute the WRONG dedup
+        // key and leave the real marker behind.
+        assert_ne!(doc_id, content_hash);
+
+        let dedup_key = ContentHasher::workspace_hash_key(&ws, content_hash);
+        let all_keys = state.kv_storage.keys().await.unwrap();
+        let metadata = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        purge_document(&state, &ws, doc_id, &metadata, &all_keys)
+            .await
+            .unwrap();
+
+        assert!(
+            state.kv_storage.get_by_id(&dedup_key).await.unwrap().is_none(),
+            "dedup marker (hash from metadata `sha256`) must be purged even when document_id != sha256"
+        );
+    }
+
+    /// REVIEW-165-03-HIGH (Gemini): a single-document delete MUST NOT wipe the whole
+    /// workspace. Seed two docs; the second backs a graph node. Purge ONLY doc1 and
+    /// assert doc2's node (and metadata) survive — a clear_workspace would have removed
+    /// them.
+    #[tokio::test]
+    async fn test_single_doc_purge_does_not_clear_workspace() {
+        use std::collections::HashMap;
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws = uuid::Uuid::new_v4().to_string();
+
+        seed_doc(&state, &ws, "doc1", "content_hash", "hash1").await;
+        seed_doc(&state, &ws, "doc2", "content_hash", "hash2").await;
+
+        // Graph node owned solely by doc2.
+        let mut props: HashMap<String, serde_json::Value> = HashMap::new();
+        props.insert("source_ids".to_string(), serde_json::json!(["doc2"]));
+        state
+            .graph_storage
+            .upsert_node("entity-doc2", props)
+            .await
+            .unwrap();
+
+        let all_keys = state.kv_storage.keys().await.unwrap();
+        let meta1 = state
+            .kv_storage
+            .get_by_id("doc1-metadata")
+            .await
+            .unwrap()
+            .unwrap();
+        purge_document(&state, &ws, "doc1", &meta1, &all_keys)
+            .await
+            .unwrap();
+
+        let nodes = state.graph_storage.get_all_nodes().await.unwrap();
+        assert!(
+            nodes.iter().any(|n| n.id == "entity-doc2"),
+            "doc2's entity must survive a single-doc delete of doc1 (no clear_workspace)"
+        );
+        assert!(
+            state
+                .kv_storage
+                .get_by_id("doc2-metadata")
+                .await
+                .unwrap()
+                .is_some(),
+            "doc2 metadata must survive a single-doc delete of doc1"
+        );
+    }
+
+    /// D-01/D-03: delete_all_documents is workspace-scoped — a doc in workspace B is NOT
+    /// deleted by a delete-all scoped to workspace A (blast-radius closure).
+    #[tokio::test]
+    async fn test_delete_all_documents_is_workspace_scoped() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws_a = uuid::Uuid::new_v4().to_string();
+        let ws_b = uuid::Uuid::new_v4().to_string();
+        seed_doc(&state, &ws_a, "docA", "content_hash", "hashA").await;
+        seed_doc(&state, &ws_b, "docB", "content_hash", "hashB").await;
+
+        let ctx = TenantContext {
+            workspace_id: Some(ws_a.clone()),
+            ..Default::default()
+        };
+        let resp = delete_all_documents(axum::extract::State(state.clone()), ctx)
+            .await
+            .expect("delete_all_documents must succeed");
+        assert_eq!(resp.0.deleted_count, 1, "only workspace-A's doc is deleted");
+
+        assert!(
+            state
+                .kv_storage
+                .get_by_id("docA-metadata")
+                .await
+                .unwrap()
+                .is_none(),
+            "workspace-A doc must be deleted"
+        );
+        assert!(
+            state
+                .kv_storage
+                .get_by_id("docB-metadata")
+                .await
+                .unwrap()
+                .is_some(),
+            "workspace-B doc must SURVIVE a delete-all scoped to workspace A"
+        );
+        assert!(
+            state
+                .kv_storage
+                .get_by_id(&ContentHasher::workspace_hash_key(&ws_b, "hashB"))
+                .await
+                .unwrap()
+                .is_some(),
+            "workspace-B dedup marker must survive"
+        );
+    }
+
+    /// Fail-closed: delete_all_documents with NO workspace context is a no-op (never a
+    /// global wipe) — RESEARCH Pitfall 4 blast-radius closure.
+    #[tokio::test]
+    async fn test_delete_all_documents_no_context_is_noop() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let ws = uuid::Uuid::new_v4().to_string();
+        seed_doc(&state, &ws, "docA", "content_hash", "hashA").await;
+
+        let ctx = TenantContext::default(); // no workspace_id
+        let resp = delete_all_documents(axum::extract::State(state.clone()), ctx)
+            .await
+            .expect("must succeed as a no-op");
+        assert_eq!(resp.0.deleted_count, 0, "no-op with missing workspace context");
+        assert!(
+            state
+                .kv_storage
+                .get_by_id("docA-metadata")
+                .await
+                .unwrap()
+                .is_some(),
+            "no document may be deleted without workspace context (fail-closed)"
         );
     }
 }

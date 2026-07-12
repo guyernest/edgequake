@@ -410,6 +410,34 @@ impl RawDocsStorage {
         Ok(())
     }
 
+    /// Delete the object at `key` from S3.
+    ///
+    /// Phase 165-03 (D-07 — "deleted means gone"): the document-purge cascade calls this
+    /// so a deleted document leaves no orphaned raw-doc object behind. S3 `DeleteObject`
+    /// is idempotent — deleting a missing key is not an error. An empty bucket name
+    /// (unit-test / in-memory path) is a no-op (no S3 call is made).
+    ///
+    /// # Errors
+    ///
+    /// Returns `AwsStorageError::S3Error` on any SDK error.
+    pub async fn delete_object(&self, key: &str) -> Result<(), AwsStorageError> {
+        if self.bucket.is_empty() {
+            return Ok(());
+        }
+
+        self.s3_client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| {
+                AwsStorageError::S3Error(format!("delete_object '{}': {}", key, e))
+            })?;
+
+        Ok(())
+    }
+
     /// List raw documents under `prefix`, following continuation tokens to return ALL
     /// matching objects (review concern #6 — do not silently cap at 1,000 objects).
     ///

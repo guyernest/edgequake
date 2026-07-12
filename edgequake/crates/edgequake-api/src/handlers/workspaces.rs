@@ -1148,10 +1148,29 @@ pub async fn delete_workspace(
         }
     }
 
-    // 4c. SEAM for Phase 165-03: the per-document full purge
-    // (dedup markers / chunks / derived data) is wired in HERE via the shared
-    // `purge_workspace_documents(workspace_id)` primitive — it MUST run BEFORE
-    // the workspace-row deletion below so no document data is orphaned.
+    // 4c. Phase 165-03: full per-document purge (dedup markers / raw docs / derived data)
+    // via the SHARED `purge_workspace_documents` primitive — the SAME implementation
+    // delete_all_documents uses (one purge, two callers). This runs BEFORE the
+    // workspace-row deletion below so no document data (esp. the
+    // `doc:hash:{workspace}:{sha256}` dedup rows that section 3 above did not clear) is
+    // orphaned. Best-effort: a purge error must not block workspace-row removal.
+    match crate::handlers::documents::purge_workspace_documents(&state, &workspace_id_str).await {
+        Ok(purge_counts) => {
+            tracing::info!(
+                workspace_id = %workspace_id,
+                purged_documents = purge_counts.deleted_count,
+                purged_chunks = purge_counts.total_chunks_deleted,
+                "Purged workspace documents (dedup + raw docs + derived data)"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                error = %e,
+                "Failed to purge workspace documents during cascade (continuing to workspace-row delete)"
+            );
+        }
+    }
 
     // 5. Finally delete the workspace record from database (LAST — so the slug
     // is never orphaned; see the resolve-slug-first step at the top).
