@@ -237,7 +237,17 @@ pub async fn rebuild_track_is_terminal(
     kv_storage: &Arc<dyn KVStorage>,
     track_id: &str,
 ) -> anyhow::Result<bool> {
-    const TERMINAL_STATUSES: [&str; 4] = ["completed", "partial_failure", "failed", "cancelled"];
+    // 165.1-01 (D-07): the pipeline's own terminal success status is now `chunked` (never
+    // `completed` — reserved for the store_extractions write-back). Without this arm, EVERY
+    // rebuild_kg_ track would appear permanently non-terminal once its docs finish chunk+embed,
+    // and the auto-export-snapshot hook would never fire.
+    const TERMINAL_STATUSES: [&str; 5] = [
+        "completed",
+        crate::handlers::documents::STATUS_CHUNKED,
+        "partial_failure",
+        "failed",
+        "cancelled",
+    ];
 
     let all_keys = kv_storage
         .keys()
@@ -1336,6 +1346,21 @@ mod tests {
             .await
             .unwrap();
         // All terminal (completed/failed both count) → exportable
+        assert!(rebuild_track_is_terminal(&state.kv_storage, "rebuild_kg_x")
+            .await
+            .unwrap());
+
+        // 165.1-01 (D-07): "chunked" — the pipeline's own terminal success status — must
+        // ALSO count as terminal, or every rebuild track would appear stuck forever once
+        // extraction moved off the pipeline.
+        state
+            .kv_storage
+            .upsert(&[(
+                "b-metadata".to_string(),
+                json!({ "id": "b", "track_id": "rebuild_kg_x", "status": "chunked" }),
+            )])
+            .await
+            .unwrap();
         assert!(rebuild_track_is_terminal(&state.kv_storage, "rebuild_kg_x")
             .await
             .unwrap());

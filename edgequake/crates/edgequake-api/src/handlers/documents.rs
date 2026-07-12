@@ -274,13 +274,18 @@ pub enum ResumeAction {
 /// | `awaiting_schema` | AdvanceToExtracting |
 /// | `extracting`      | AlreadyRunning      |
 /// | `completed`       | NoOp                |
+/// | `chunked`         | NoOp (165.1-01 D-07 — the pipeline's own terminal success status) |
 /// | `failed`/`cancelled` | Conflict         |
 /// | anything else     | Conflict            |
 pub fn resume_decision(current_status: &str) -> ResumeAction {
     match current_status {
         "awaiting_schema" => ResumeAction::AdvanceToExtracting,
         "extracting" => ResumeAction::AlreadyRunning,
-        "completed" => ResumeAction::NoOp,
+        // 165.1-01 (D-07): the pipeline itself now terminates successful docs at `chunked`
+        // (never `completed` — that's reserved for the store_extractions write-back). Without
+        // this arm, every chunk+embedded doc would fall through to the `_ => Conflict` catch-all
+        // and a repeat resume call would wrongly 409 instead of idempotently no-op'ing.
+        "completed" | STATUS_CHUNKED => ResumeAction::NoOp,
         _ => ResumeAction::Conflict,
     }
 }
@@ -732,6 +737,8 @@ async fn delete_document_for_reingestion(
     // Allowed transitions for re-ingestion:
     // - "failed" → "deleting" (retry after error)
     // - "completed" → "deleting" (re-extract with new settings)
+    // - "chunked" → "deleting" (165.1-01 D-07: the pipeline's own terminal success status —
+    //   without this arm, a doc that finished chunk+embed could never be re-ingested)
     // - "cancelled" → "deleting" (user cancelled, wants to retry)
     //
     // Disallowed (return conflict):
@@ -767,28 +774,43 @@ async fn delete_document_for_reingestion(
                 "Atomic status transition succeeded - safe to delete"
             );
         } else {
-            // Try "cancelled" → "deleting"
-            let transitioned_from_cancelled = state
+            // Try STATUS_CHUNKED ("chunked") → "deleting" (165.1-01 D-07)
+            let transitioned_from_chunked = state
                 .kv_storage
-                .transition_if_status(&metadata_key, "cancelled", "deleting")
+                .transition_if_status(&metadata_key, STATUS_CHUNKED, "deleting")
                 .await
                 .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
 
-            if transitioned_from_cancelled {
+            if transitioned_from_chunked {
                 tracing::info!(
                     document_id = %document_id,
-                    from_status = "cancelled",
+                    from_status = STATUS_CHUNKED,
                     "Atomic status transition succeeded - safe to delete"
                 );
             } else {
-                // None of the allowed transitions worked - document state prevents re-ingestion
-                // WHY: This is not necessarily an error - document might be processing, pending, or deleted
-                tracing::warn!(
-                    document_id = %document_id,
-                    metadata_key = %metadata_key,
-                    "Cannot re-ingest: document status prevents transition (processing/pending/deleting/not found)"
-                );
-                return Ok(false);
+                // Try "cancelled" → "deleting"
+                let transitioned_from_cancelled = state
+                    .kv_storage
+                    .transition_if_status(&metadata_key, "cancelled", "deleting")
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
+
+                if transitioned_from_cancelled {
+                    tracing::info!(
+                        document_id = %document_id,
+                        from_status = "cancelled",
+                        "Atomic status transition succeeded - safe to delete"
+                    );
+                } else {
+                    // None of the allowed transitions worked - document state prevents re-ingestion
+                    // WHY: This is not necessarily an error - document might be processing, pending, or deleted
+                    tracing::warn!(
+                        document_id = %document_id,
+                        metadata_key = %metadata_key,
+                        "Cannot re-ingest: document status prevents transition (processing/pending/deleting/not found)"
+                    );
+                    return Ok(false);
+                }
             }
         }
     }
@@ -986,7 +1008,9 @@ pub(crate) async fn reprocess_document_from_s3(
                 .await?
                 .unwrap_or_else(|| metadata.clone());
             if let Some(obj) = final_metadata.as_object_mut() {
-                obj.insert("status".to_string(), serde_json::json!("completed"));
+                // 165.1-01 (D-07): chunk+embed done — honest "chunked", never "completed"
+                // (reserved for the future store_extractions write-back).
+                obj.insert("status".to_string(), serde_json::json!(STATUS_CHUNKED));
                 obj.insert("chunk_count".to_string(), serde_json::json!(chunk_count));
                 obj.insert("entity_count".to_string(), serde_json::json!(entity_count));
                 obj.insert(
@@ -1302,7 +1326,8 @@ pub async fn upload_document(
             .await
         {
             Ok(outcome) => (
-                "completed".to_string(),
+                // 165.1-01 (D-07): honest "chunked" — extraction moved to the agent tier.
+                STATUS_CHUNKED.to_string(),
                 Some(outcome.chunk_count),
                 Some(outcome.entity_count),
                 Some(outcome.relationship_count),
@@ -2509,6 +2534,7 @@ pub async fn delete_document(
     //   "pending"         → Cannot delete (queued for processing)
     //   "processing"      → Cannot delete (actively being processed)
     //   "completed"       → Can delete (processing finished successfully with entities)
+    //   "chunked"         → Can delete (165.1-01 D-07: chunk+embed done, ready-for-extraction)
     //   "processed"       → Can delete (legacy status, same as completed)
     //   "partial_failure" → Can delete (processed but 0 entities extracted - FIX-5)
     //   "failed"          → Can delete (processing failed, cleanup partial data)
@@ -2540,9 +2566,11 @@ pub async fn delete_document(
                 document_id
             )));
         }
-        "completed" | "processed" | "partial_failure" | "failed" | "cancelled" | "unknown" => {
+        "completed" | STATUS_CHUNKED | "processed" | "partial_failure" | "failed" | "cancelled"
+        | "unknown" => {
             // OK to delete
             // OODA-13: Added "cancelled" status to explicitly allow deletion after task cancellation
+            // 165.1-01 (D-07): added "chunked" — the pipeline's own terminal success status.
             tracing::debug!(
                 document_id = %document_id,
                 status = %document_status,
@@ -4310,19 +4338,30 @@ pub async fn update_document(
         .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
 
     if !transitioned {
-        // Try failed -> re_ingesting
-        let transitioned_from_failed = state
+        // Try STATUS_CHUNKED ("chunked") -> re_ingesting (165.1-01 D-07: the pipeline's own
+        // terminal success status — without this arm, a chunk+embedded doc could never be
+        // re-ingested via this handler).
+        let transitioned_from_chunked = state
             .kv_storage
-            .transition_if_status(&metadata_key, "failed", "re_ingesting")
+            .transition_if_status(&metadata_key, STATUS_CHUNKED, "re_ingesting")
             .await
             .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
 
-        if !transitioned_from_failed {
-            return Err(ApiError::Conflict(format!(
-                "Cannot update document '{}'. Document must be in 'completed' or 'failed' status. \
-                 It may currently be processing or pending.",
-                document_id
-            )));
+        if !transitioned_from_chunked {
+            // Try failed -> re_ingesting
+            let transitioned_from_failed = state
+                .kv_storage
+                .transition_if_status(&metadata_key, "failed", "re_ingesting")
+                .await
+                .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
+
+            if !transitioned_from_failed {
+                return Err(ApiError::Conflict(format!(
+                    "Cannot update document '{}'. Document must be in 'completed', 'chunked', \
+                     or 'failed' status. It may currently be processing or pending.",
+                    document_id
+                )));
+            }
         }
     }
 
@@ -4442,7 +4481,9 @@ pub async fn update_document(
                 .map(|e| e.relationships.len())
                 .sum();
 
-            // Update metadata to completed
+            // 165.1-01 (D-07): update metadata to the honest "chunked" status — extraction
+            // moved to the agent tier, so 0 entities/relationships here is expected, not a
+            // failure. "completed" is reserved for the store_extractions write-back path.
             let mut final_metadata = state
                 .kv_storage
                 .get_by_id(&metadata_key)
@@ -4450,7 +4491,7 @@ pub async fn update_document(
                 .unwrap_or(serde_json::json!({}));
 
             if let Some(obj) = final_metadata.as_object_mut() {
-                obj.insert("status".to_string(), serde_json::json!("completed"));
+                obj.insert("status".to_string(), serde_json::json!(STATUS_CHUNKED));
                 obj.insert("entity_count".to_string(), serde_json::json!(entity_count));
                 obj.insert(
                     "relationship_count".to_string(),
@@ -4472,7 +4513,7 @@ pub async fn update_document(
 
             Ok(Json(UpdateDocumentResponse {
                 document_id: document_id.clone(),
-                status: "completed".to_string(),
+                status: STATUS_CHUNKED.to_string(),
                 message: format!(
                     "Document re-ingested: {} entities, {} relationships, {} chunks",
                     entity_count,
@@ -4865,12 +4906,15 @@ pub async fn resume_document(
             ));
         }
         ResumeAction::NoOp => {
+            // 165.1-01 (D-07): current_status may honestly be either the legacy "completed"
+            // or the pipeline's own "chunked" terminal status — echo it back rather than
+            // hardcoding one.
             return Ok((
                 StatusCode::OK,
                 Json(ResumeDocumentResponse {
                     document_id,
-                    status: "completed".to_string(),
-                    message: "Document already completed".to_string(),
+                    status: current_status.to_string(),
+                    message: format!("Document already {}", current_status),
                 }),
             ));
         }
@@ -4907,8 +4951,8 @@ pub async fn resume_document(
             }
 
             // CAS succeeded: run the REAL reprocess (Phase 165-04 — replaces run_resume_stub).
-            // Reads the uploaded bytes from S3, runs chunk+extract, writes honest terminal
-            // metadata (completed with counts, or failed). Idempotent (D-10).
+            // Reads the uploaded bytes from S3, runs chunk+embed, writes honest terminal
+            // metadata (165.1-01 D-07: `chunked` with counts, or `failed`). Idempotent (D-10).
             let outcome =
                 reprocess_document_from_s3(&state, workspace_id_str, &document_id, &meta).await?;
 
@@ -4916,7 +4960,7 @@ pub async fn resume_document(
                 StatusCode::OK,
                 Json(ResumeDocumentResponse {
                     document_id,
-                    status: "completed".to_string(),
+                    status: STATUS_CHUNKED.to_string(),
                     message: format!(
                         "Document resumed: {} chunks, {} entities, {} relationships",
                         outcome.chunk_count, outcome.entity_count, outcome.relationship_count
@@ -5378,6 +5422,12 @@ mod tests {
             resume_decision("completed"),
             ResumeAction::NoOp,
             "completed → NoOp (idempotent 200)"
+        );
+        assert_eq!(
+            resume_decision(STATUS_CHUNKED),
+            ResumeAction::NoOp,
+            "165.1-01 (D-07): chunked → NoOp (idempotent 200) — the pipeline's own terminal \
+             success status must not fall through to the Conflict catch-all"
         );
         assert_eq!(
             resume_decision("failed"),
@@ -5891,7 +5941,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(final_meta["status"], "completed", "status must be completed");
+        // 165.1-01 (D-07): success writes the honest "chunked" status now, not "completed"
+        // (extraction moved to the agent tier — reserved for store_extractions write-back).
+        assert_eq!(final_meta["status"], STATUS_CHUNKED, "status must be chunked");
         assert!(
             final_meta["chunk_count"].as_u64().unwrap_or(0) > 0,
             "metadata chunk_count must be > 0 after real reprocess"
@@ -6066,9 +6118,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // 165.1-01 (D-07): success writes the honest "chunked" status now, not "completed".
         assert_eq!(
-            final_meta["status"], "completed",
-            "auto-processed upload must land at completed, not stuck at extracting/chunk_count=0"
+            final_meta["status"], STATUS_CHUNKED,
+            "auto-processed upload must land at chunked, not stuck at extracting/chunk_count=0"
         );
     }
 

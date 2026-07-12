@@ -1686,13 +1686,16 @@ impl AppState {
         Ok(())
     }
 
-    /// Create a workspace-specific pipeline with the workspace's LLM configuration.
+    /// Create a workspace-specific pipeline with the workspace's embedding configuration.
     ///
-    /// @implements SPEC-032: Workspace-specific LLM for ingestion
+    /// @implements SPEC-032: Workspace-specific embedding for ingestion (D-07: LLM/extraction
+    /// removed — 165.1-01)
     ///
-    /// This method creates a temporary pipeline configured with the workspace's
-    /// LLM and embedding providers. Used during document ingestion to ensure
-    /// that each workspace can use its own model configuration.
+    /// This method creates a temporary pipeline configured with the workspace's embedding
+    /// provider ONLY. Used during document ingestion (chunk+embed) to ensure that each
+    /// workspace can use its own embedding model configuration. Entity/relationship
+    /// extraction has moved to the agent tier (Phase 165.1, D-07) — `workspace.llm_provider`/
+    /// `llm_model` are NEVER read by this method, and no extractor is ever attached.
     ///
     /// # Arguments
     ///
@@ -1700,8 +1703,9 @@ impl AppState {
     ///
     /// # Returns
     ///
-    /// Returns a `Pipeline` configured with the workspace's LLM and embedding providers.
-    /// Falls back to the global pipeline's providers if workspace config lookup fails.
+    /// Returns a `Pipeline` configured with the workspace's embedding provider (chunk+embed
+    /// only). Falls back to the global pipeline if workspace config lookup or embedding
+    /// provider construction fails.
     ///
     /// # Examples
     ///
@@ -1711,7 +1715,6 @@ impl AppState {
     /// ```
     pub async fn create_workspace_pipeline(&self, workspace_id: &str) -> Arc<Pipeline> {
         use edgequake_llm::ProviderFactory;
-        use edgequake_pipeline::LLMExtractor;
 
         // Parse workspace_id to UUID
         let workspace_uuid = match uuid::Uuid::parse_str(workspace_id) {
@@ -1731,43 +1734,38 @@ impl AppState {
 
         match workspace_result {
             Ok(Some(ws)) => {
-                // Try to create workspace-specific LLM provider with safety limits
-                // @implements FEAT0779: Safety limits for LLM calls (AppState)
-                // @implements BR0777: Hard max_tokens limit enforcement
-                // @implements BR0778: Request timeout enforcement
-                let llm_provider =
-                    ProviderFactory::create_safe_llm_provider(&ws.llm_provider, &ws.llm_model);
-
-                // Try to create workspace-specific embedding provider with safety limits
+                // 165.1-01 (D-07/D-08, T-165.1-01-01): this is the builder BOTH live reprocess
+                // call sites use (documents.rs reprocess_document_from_s3 + the re-ingest
+                // handler). workspace.llm_provider/llm_model are NEVER read here anymore —
+                // this read is exactly what let a workspace row with the stale
+                // llm_provider="ollama" rebuild an unreachable-from-Lambda extractor. Only the
+                // embedding provider is built; no extractor is ever constructed or attached,
+                // and there is no longer any LLM-provider-failure case to silently fall back
+                // from (the Pitfall-2 "DEFAULT pipeline (Ollama!)" trap this neutralizes).
                 let embedding_provider = ProviderFactory::create_safe_embedding_provider(
                     &ws.embedding_provider,
                     &ws.embedding_model,
                     ws.embedding_dimension,
                 );
 
-                // If both providers were created successfully, use them
-                if let (Ok(llm), Ok(embedding)) = (llm_provider, embedding_provider) {
+                // If the embedding provider was created successfully, use it (chunk+embed only).
+                if let Ok(embedding) = embedding_provider {
                     tracing::info!(
                         workspace_id = workspace_id,
-                        llm_model = %ws.llm_full_id(),
                         embedding_model = %ws.embedding_full_id(),
-                        "Using workspace-specific LLM configuration for pipeline (with safety limits)"
+                        "Using workspace-specific embedding configuration for pipeline (chunk+embed only — D-07)"
                     );
 
-                    let extractor = Arc::new(LLMExtractor::new(llm));
                     return Arc::new(
-                        Pipeline::default_pipeline()
-                            .with_extractor(extractor)
-                            .with_embedding_provider(embedding),
+                        Pipeline::default_pipeline().with_embedding_provider(embedding),
                     );
                 }
 
                 // Log warning and fall back to global pipeline
                 tracing::warn!(
                     workspace_id = workspace_id,
-                    llm_config = %ws.llm_full_id(),
                     embedding_config = %ws.embedding_full_id(),
-                    "Failed to create workspace-specific providers, using global pipeline"
+                    "Failed to create workspace-specific embedding provider, using global pipeline"
                 );
             }
             Ok(None) => {

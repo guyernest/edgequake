@@ -26,6 +26,17 @@
 //!
 //! # Pipeline Provider Selection Flow
 //!
+//! ## 165.1-01 (D-07/D-08): chunk+embed ONLY — workspace LLM config is dead code here
+//!
+//! Entity/relationship extraction has moved off this pipeline to the agent tier
+//! (Phase 165.1). `workspace.llm_provider`/`llm_model` are NEVER read by either builder
+//! below anymore — this was the exact read that caused the live `help` bake to try
+//! reaching `llm_provider="ollama"` at `http://localhost:11434` from Lambda. Only the
+//! embedding provider is built; no extractor is ever constructed or attached, so the
+//! "DEFAULT pipeline (Ollama!)" silent-fallback trap described below no longer has an
+//! LLM-shaped failure mode to fall into (embedding-provider failure can still trigger the
+//! non-strict fallback, which is still meaningful and unchanged).
+//!
 //! ```text
 //!  Worker picks task from queue
 //!       │
@@ -40,19 +51,18 @@
 //!       ├── YES (production) ──► get_workspace_pipeline_strict()
 //!       │                             │
 //!       │                             ├── Lookup workspace in DB
-//!       │                             ├── create_safe_llm_provider(ws.llm_provider, ws.llm_model)
 //!       │                             ├── create_safe_embedding_provider(ws.embedding_*)
+//!       │                             │   (workspace.llm_provider/llm_model NEVER read — D-07/D-08)
 //!       │                             │
-//!       │                             ├── Both OK? ──► Workspace Pipeline (correct provider)
-//!       │                             └── Either fails? ──► TaskError (task fails clearly)
+//!       │                             ├── OK? ──► Workspace Pipeline (chunk+embed only)
+//!       │                             └── Fails? ──► TaskError (task fails clearly)
 //!       │
 //!       └── NO (legacy/test) ──► get_workspace_pipeline()
 //!                                     │
 //!                                     ├── Same workspace lookup...
 //!                                     │
-//!                                     ├── Both OK? ──► Workspace Pipeline (correct)
-//!                                     └── Any failure? ──► DEFAULT pipeline (Ollama!)
-//!                                                          ^ THIS is the silent bug
+//!                                     ├── OK? ──► Workspace Pipeline (chunk+embed only)
+//!                                     └── Fails? ──► DEFAULT pipeline (chunk+embed only too)
 //! ```
 //!
 //! ## Implements
@@ -60,20 +70,20 @@
 //! - [`FEAT0470`]: Async document processing
 //! - [`FEAT0471`]: Pipeline integration
 //! - [`FEAT0472`]: Progress tracking via PipelineState
-//! - [`SPEC-032`]: Workspace-specific LLM/embedding provider selection
+//! - [`SPEC-032`]: Workspace-specific embedding provider selection (D-07: LLM/extraction removed)
 //! - [`OODA-198`]: Provider lineage tracking
 //!
 //! ## Use Cases
 //!
 //! - [`UC2070`]: System processes document asynchronously
 //! - [`UC2071`]: System updates storage after processing
-//! - [`UC2072`]: System uses workspace-configured LLM/embedding for processing
+//! - [`UC2072`]: System uses workspace-configured embedding for processing (D-07: chunk+embed only)
 //!
 //! ## Enforces
 //!
 //! - [`BR0470`]: Task queue integration
 //! - [`BR0471`]: Error propagation to task result
-//! - [`BR0472`]: Documents processed with workspace-specific providers
+//! - [`BR0472`]: Documents processed with workspace-specific embedding provider
 
 use std::sync::Arc;
 
@@ -85,7 +95,7 @@ use crate::handlers::websocket_types::{
 use crate::pipeline_progress_callback::PipelineProgressCallback;
 use crate::state::SharedWorkspaceService;
 use edgequake_llm::ModelsConfig;
-use edgequake_pipeline::{ChunkProgressCallback, ChunkProgressUpdate, LLMExtractor, Pipeline};
+use edgequake_pipeline::{ChunkProgressCallback, ChunkProgressUpdate, Pipeline};
 use edgequake_storage::traits::{GraphStorage, KVStorage, VectorStorage, WorkspaceVectorRegistry};
 use edgequake_tasks::{
     PipelinePhase, PipelineState, Task, TaskError, TaskProcessor, TaskResult, TaskType,
@@ -383,52 +393,33 @@ impl DocumentTaskProcessor {
         // Look up workspace configuration
         match workspace_service.get_workspace(workspace_uuid).await {
             Ok(Some(ws)) => {
-                // Try to create workspace-specific LLM provider with safety limits
-                // @implements OODA-189: Explicit error logging for provider failures
-                // @implements FEAT0780: Safety limits for LLM calls (DocumentTaskProcessor)
-                let llm_provider_result =
-                    ProviderFactory::create_safe_llm_provider(&ws.llm_provider, &ws.llm_model);
-
-                // Try to create workspace-specific embedding provider with safety limits
+                // 165.1-01 (D-07/D-08): the pipeline is chunk+embed ONLY — entity/relationship
+                // extraction has moved to the agent tier. workspace.llm_provider/llm_model are
+                // NEVER read here anymore (this read was the live "help" bake's root cause:
+                // llm_provider="ollama" unreachable from Lambda). Only the embedding provider
+                // is built; no extractor is ever constructed or attached.
                 let embedding_provider_result = ProviderFactory::create_safe_embedding_provider(
                     &ws.embedding_provider,
                     &ws.embedding_model,
                     ws.embedding_dimension,
                 );
 
-                // Check for provider creation failures and log explicit errors
-                match (&llm_provider_result, &embedding_provider_result) {
-                    (Ok(llm), Ok(embedding)) => {
-                        // SUCCESS: Both providers created
+                match embedding_provider_result {
+                    Ok(embedding) => {
+                        // SUCCESS: embedding provider created (chunk+embed only)
                         info!(
                             workspace_id = workspace_id,
-                            llm_provider = %ws.llm_provider,
-                            llm_model = %ws.llm_model,
                             embedding_provider = %ws.embedding_provider,
                             embedding_model = %ws.embedding_model,
-                            "[PIPELINE] SPEC-032: Using workspace-specific providers for document processing"
+                            "[PIPELINE] SPEC-032: Using workspace-specific embedding provider for document processing (chunk+embed only — D-07)"
                         );
 
-                        let extractor = Arc::new(LLMExtractor::new(Arc::clone(llm)));
                         return Arc::new(
                             Pipeline::default_pipeline()
-                                .with_extractor(extractor)
-                                .with_embedding_provider(Arc::clone(embedding)),
+                                .with_embedding_provider(Arc::clone(&embedding)),
                         );
                     }
-                    (Err(llm_err), Ok(_)) => {
-                        // LLM provider failed - this is a CRITICAL issue
-                        error!(
-                            workspace_id = workspace_id,
-                            llm_provider = %ws.llm_provider,
-                            llm_model = %ws.llm_model,
-                            error = %llm_err,
-                            "CRITICAL: Failed to create workspace LLM provider. \
-                             Document extraction will use DEFAULT provider instead of workspace config. \
-                             This may result in unexpected extraction results."
-                        );
-                    }
-                    (Ok(_), Err(embed_err)) => {
+                    Err(embed_err) => {
                         // Embedding provider failed - this is a CRITICAL issue
                         error!(
                             workspace_id = workspace_id,
@@ -440,30 +431,14 @@ impl DocumentTaskProcessor {
                              This may result in dimension mismatches or unexpected query results."
                         );
                     }
-                    (Err(llm_err), Err(embed_err)) => {
-                        // Both providers failed - this is a CRITICAL issue
-                        error!(
-                            workspace_id = workspace_id,
-                            llm_provider = %ws.llm_provider,
-                            llm_model = %ws.llm_model,
-                            llm_error = %llm_err,
-                            embedding_provider = %ws.embedding_provider,
-                            embedding_model = %ws.embedding_model,
-                            embedding_error = %embed_err,
-                            "CRITICAL: Failed to create BOTH workspace providers. \
-                             Document processing will use DEFAULT pipeline instead of workspace config. \
-                             Check API keys and provider configuration."
-                        );
-                    }
                 }
 
                 // Fallback to default pipeline (but with explicit ERROR logging above)
                 warn!(
                     workspace_id = workspace_id,
-                    llm_config = %ws.llm_full_id(),
                     embedding_config = %ws.embedding_full_id(),
-                    "Falling back to default pipeline due to provider creation failure. \
-                     WHY: This means document extraction will use the SERVER DEFAULT provider (likely Ollama) \
+                    "Falling back to default pipeline due to embedding provider creation failure. \
+                     WHY: This means document embeddings will use the SERVER DEFAULT provider \
                      instead of the workspace-configured provider. Check API keys and provider config."
                 );
             }
@@ -548,19 +523,10 @@ impl DocumentTaskProcessor {
                 )
             })?;
 
-        // Create workspace-specific LLM provider - FAIL on error
-        let llm_provider =
-            ProviderFactory::create_safe_llm_provider(&ws.llm_provider, &ws.llm_model).map_err(
-                |e| {
-                    format!(
-                        "OODA-16: Failed to create LLM provider '{}' with model '{}': {}. \
-                     Check if OPENAI_API_KEY is set for OpenAI providers.",
-                        ws.llm_provider, ws.llm_model, e
-                    )
-                },
-            )?;
-
-        // Create workspace-specific embedding provider - FAIL on error
+        // 165.1-01 (D-07/D-08): the pipeline is chunk+embed ONLY — workspace.llm_provider/
+        // llm_model are NEVER read here anymore, and no extractor is ever constructed or
+        // attached. Only the embedding provider is created, and it still fails loud (no
+        // silent fallback in strict mode).
         let embedding_provider = ProviderFactory::create_safe_embedding_provider(
             &ws.embedding_provider,
             &ws.embedding_model,
@@ -574,20 +540,16 @@ impl DocumentTaskProcessor {
             )
         })?;
 
-        // SUCCESS: Both providers created
+        // SUCCESS: embedding provider created (chunk+embed only)
         info!(
             workspace_id = workspace_id,
-            llm_provider = %ws.llm_provider,
-            llm_model = %ws.llm_model,
             embedding_provider = %ws.embedding_provider,
             embedding_model = %ws.embedding_model,
-            "[PIPELINE] OODA-16: Successfully created workspace-specific providers (STRICT mode)"
+            "[PIPELINE] OODA-16: Successfully created workspace embedding provider (STRICT mode, chunk+embed only — D-07)"
         );
 
-        let extractor = Arc::new(LLMExtractor::new(Arc::clone(&llm_provider)));
         Ok(Arc::new(
             Pipeline::default_pipeline()
-                .with_extractor(extractor)
                 .with_embedding_provider(Arc::clone(&embedding_provider)),
         ))
     }
@@ -1715,31 +1677,16 @@ impl DocumentTaskProcessor {
         stats_with_lineage.embedding_model = Some(provider_lineage.embedding_model.clone());
         stats_with_lineage.embedding_dimensions = Some(provider_lineage.embedding_dimension);
 
-        // FIX-1: Validate processing results before marking completed
-        // WHY: Prevent silent failures where status="completed" but entity_count=0
-        // CRITICAL: This detects documents that went through pipeline but extracted nothing
-        let final_status = if result.stats.entity_count == 0 && result.stats.chunk_count > 0 {
-            // Pipeline created chunks but extracted 0 entities - likely LLM failure
-            warn!(
-                document_id = %document_id,
-                chunk_count = result.stats.chunk_count,
-                failed_chunks = result.stats.failed_chunks,
-                "ANOMALY: Document processed but extracted 0 entities from {} chunks - marking as partial_failure",
-                result.stats.chunk_count
-            );
-            "partial_failure"
-        } else if result.stats.failed_chunks == result.stats.chunk_count
-            && result.stats.chunk_count > 0
-        {
-            // ALL chunks failed extraction - complete failure
-            error!(
-                document_id = %document_id,
-                chunk_count = result.stats.chunk_count,
-                "CRITICAL: ALL {} chunks failed entity extraction - marking as failed",
-                result.stats.chunk_count
-            );
-            "failed"
-        } else if result.stats.chunk_count == 0 {
+        // 165.1-01 (D-07, REVIEW-165.1-01, Gemini HIGH): entity/relationship extraction has
+        // moved off this pipeline to the agent tier — chunk_count>0 with entity_count==0 is
+        // now the EXPECTED outcome of EVERY successful chunk+embed run, not an anomaly. The
+        // prior "0 entities -> partial_failure" heuristic is REMOVED: with the extractor
+        // detached in all three pipeline builders, it would otherwise mark every
+        // async-queued document partial_failure, and the agent tier would never pick up the
+        // resulting silently-skipped documents. Success now honestly reports
+        // `crate::handlers::documents::STATUS_CHUNKED` ("chunked") — chunk+embed done,
+        // ready for the agent tier's extraction step.
+        let final_status = if result.stats.chunk_count == 0 {
             // No chunks created at all - chunking failed
             error!(
                 document_id = %document_id,
@@ -1748,7 +1695,7 @@ impl DocumentTaskProcessor {
             );
             "failed"
         } else {
-            "completed"
+            crate::handlers::documents::STATUS_CHUNKED
         };
 
         // Update document status with validation
