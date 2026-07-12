@@ -22,28 +22,65 @@
 //! - NO `schema_ready` status is ever written (R1).
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Json,
 };
-use serde::Serialize;
-use std::sync::Arc;
+use futures::stream::StreamExt;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::handlers::documents::{
+    reprocess_document_from_s3, ReprocessOutcome, REPROCESS_MAX_CONCURRENCY, REPROCESS_SEMAPHORE,
+};
 use crate::middleware::TenantContext;
 use crate::state::AppState;
 
 // ============================================================================
-// DTOs (kept)
+// DTOs
 // ============================================================================
+
+/// Query params for the resume-all endpoint.
+#[derive(Debug, Deserialize, Default)]
+pub struct ResumeAllQuery {
+    /// Phase 165-04 D-10: when `true`, re-queue a doc REGARDLESS of its current status —
+    /// INCLUDING already-`completed` docs (re-chunk replaces prior chunks idempotently).
+    /// Default `false`: only `awaiting_schema` docs advance (the RECOVERY lever is opt-in).
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Per-doc diagnostic for a skipped/failed document (D-11 — self-diagnosable over MCP).
+#[derive(Debug, Serialize)]
+pub struct SkippedDoc {
+    /// Document id.
+    pub document_id: String,
+    /// Current status at the time of the skip decision.
+    pub status: String,
+    /// Chunk count from metadata (0 for the Pitfall-2 wedge: extracting/chunk_count=0).
+    pub chunk_count: usize,
+    /// Human-readable reason the doc was skipped or failed.
+    pub reason: String,
+}
 
 /// Response from the resume-all endpoint.
 #[derive(Debug, Serialize)]
 pub struct ResumeAllResponse {
-    /// Number of docs that were `awaiting_schema` and were successfully resumed.
+    /// Number of docs that were successfully (re)processed to completion.
     pub released: usize,
-    /// Number of docs skipped (not in `awaiting_schema`).
+    /// Number of docs skipped or failed (== `skipped_details.len()`).
     pub skipped: usize,
+    /// Whether the batch ran with `force=true` (D-10 eligibility widened to any status).
+    pub forced: bool,
+    /// Per-doc diagnostics for every skipped/failed doc (D-11).
+    pub skipped_details: Vec<SkippedDoc>,
+}
+
+/// D-10 eligibility: `force` re-queues a doc REGARDLESS of status (including `completed`);
+/// the default only advances `awaiting_schema` docs. This specifically releases the
+/// Pitfall-2 wedge (status=extracting, chunk_count=0) when `force=true`.
+pub(crate) fn is_resume_eligible(status: &str, force: bool) -> bool {
+    force || status == "awaiting_schema"
 }
 
 // ============================================================================
@@ -70,8 +107,10 @@ pub struct ResumeAllResponse {
 pub async fn resume_all_documents(
     State(state): State<AppState>,
     tenant_ctx: TenantContext,
+    Query(query): Query<ResumeAllQuery>,
     Path(workspace_id): Path<Uuid>,
 ) -> ApiResult<Json<ResumeAllResponse>> {
+    let force = query.force;
     // === R5: Verify workspace ownership ===
     let workspace = state
         .workspace_service
@@ -122,8 +161,13 @@ pub async fn resume_all_documents(
         .unwrap_or("")
         .to_string();
 
-    let mut released = 0usize;
-    let mut skipped = 0usize;
+    // === Pass 1: classify each doc (eligibility + D-11 skip reasons) ===
+    struct EligibleDoc {
+        doc_id: String,
+        meta: serde_json::Value,
+    }
+    let mut eligible: Vec<EligibleDoc> = Vec::new();
+    let mut skipped_details: Vec<SkippedDoc> = Vec::new();
 
     for meta in &metadata_values {
         // Scope to this workspace only (R5 — resume-all must not cross workspaces).
@@ -144,64 +188,86 @@ pub async fn resume_all_documents(
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-
-        if current_status != "awaiting_schema" {
-            skipped += 1;
-            continue;
-        }
-
-        // Extract document ID (key is "{doc_id}-metadata").
+        let chunk_count = meta
+            .get("chunk_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
         let doc_id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+
         if doc_id.is_empty() {
-            skipped += 1;
             continue;
         }
 
-        let metadata_key = format!("{}-metadata", doc_id);
-
-        // CAS awaiting_schema → extracting (prevents double-advance, R3/R9).
-        let advanced = state
-            .kv_storage
-            .transition_if_status(&metadata_key, "awaiting_schema", "extracting")
-            .await
-            .map_err(|e| {
-                ApiError::Internal(format!(
-                    "CAS transition awaiting_schema→extracting failed for doc {}: {}",
-                    doc_id, e
-                ))
-            })?;
-
-        if !advanced {
-            // Another concurrent call already advanced it — count as skipped.
-            skipped += 1;
+        // D-10 eligibility: force → any status (incl. completed); default → awaiting_schema.
+        if !is_resume_eligible(current_status, force) {
+            skipped_details.push(SkippedDoc {
+                document_id: doc_id.to_string(),
+                status: current_status.to_string(),
+                chunk_count,
+                reason: format!(
+                    "status={}, force not set — only awaiting_schema advances without force=true",
+                    current_status
+                ),
+            });
             continue;
         }
 
-        // Run the extraction stub (extracting → completed).
-        let processor = crate::processor::DocumentTaskProcessor::new(
-            Arc::clone(&state.pipeline),
-            Arc::clone(&state.llm_provider),
-            Arc::clone(&state.kv_storage),
-            Arc::clone(&state.vector_storage),
-            Arc::clone(&state.vector_registry),
-            Arc::clone(&state.graph_storage),
-            state.pipeline_state.clone(),
-        );
+        eligible.push(EligibleDoc {
+            doc_id: doc_id.to_string(),
+            meta: (*meta).clone(),
+        });
+    }
 
-        match processor.run_resume_stub(doc_id).await {
-            Ok(()) => released += 1,
+    // === Pass 2: reprocess eligible docs, bounded by the SHARED rate-limit budget ===
+    //
+    // Concurrency is bounded by REPROCESS_MAX_CONCURRENCY (<= 3). The inner
+    // `reprocess_document_from_s3` additionally acquires the shared `REPROCESS_SEMAPHORE`
+    // (a `tokio::sync::Semaphore`), so the batch and the upload path draw from ONE budget
+    // and ~34 near-simultaneous docs cannot saturate LLM/embedding TPM/RPM limits
+    // (REVIEW-165-04-HIGH, Gemini). No `tokio::spawn` — `buffer_unordered` polls the futures
+    // concurrently on this task (R7 anti-spawn invariant preserved).
+    tracing::debug!(
+        available_permits = REPROCESS_SEMAPHORE.available_permits(),
+        max_concurrency = REPROCESS_MAX_CONCURRENCY,
+        force,
+        "resume-all: reprocessing eligible docs under the shared Semaphore budget"
+    );
+    let outcomes: Vec<(String, Result<ReprocessOutcome, ApiError>)> =
+        futures::stream::iter(eligible.into_iter().map(|e| {
+            let state_ref = &state;
+            let ws = ws_str.clone();
+            async move {
+                let res = reprocess_document_from_s3(state_ref, &ws, &e.doc_id, &e.meta).await;
+                (e.doc_id, res)
+            }
+        }))
+        .buffer_unordered(REPROCESS_MAX_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut released = 0usize;
+    for (doc_id, res) in outcomes {
+        match res {
+            Ok(_) => released += 1,
             Err(e) => {
-                tracing::warn!(
-                    doc_id = %doc_id,
-                    error = %e,
-                    "resume_all: run_resume_stub failed for doc; counting as skipped"
-                );
-                skipped += 1;
+                tracing::warn!(doc_id = %doc_id, error = %e, "resume_all: reprocess failed");
+                skipped_details.push(SkippedDoc {
+                    document_id: doc_id,
+                    status: "failed".to_string(),
+                    chunk_count: 0,
+                    reason: format!("reprocess failed: {}", e),
+                });
             }
         }
     }
 
-    Ok(Json(ResumeAllResponse { released, skipped }))
+    let skipped = skipped_details.len();
+    Ok(Json(ResumeAllResponse {
+        released,
+        skipped,
+        forced: force,
+        skipped_details,
+    }))
 }
 
 // ============================================================================
@@ -352,5 +418,88 @@ mod tests {
             same_ws_would_resume,
             "Same-workspace awaiting_schema doc must be eligible"
         );
+    }
+
+    // =========================================================================
+    // Phase 165-04 — force eligibility (D-10) + Semaphore bound + D-11 reasons
+    // =========================================================================
+
+    /// D-10 EXACT semantics (REVIEW-165-04-HIGH, both reviewers): force=true re-queues a
+    /// doc REGARDLESS of status — including `completed` and the Pitfall-2 wedge
+    /// (extracting/chunk_count=0). Default (force=false) only advances `awaiting_schema`.
+    #[test]
+    fn test_is_resume_eligible_force_semantics() {
+        // Default: only awaiting_schema advances.
+        assert!(is_resume_eligible("awaiting_schema", false));
+        assert!(!is_resume_eligible("extracting", false));
+        assert!(!is_resume_eligible("completed", false));
+        assert!(!is_resume_eligible("failed", false));
+
+        // force=true: ANY status is eligible, including completed (D-10) and the
+        // extracting/chunk_count=0 wedge (Pitfall 2).
+        assert!(is_resume_eligible("awaiting_schema", true));
+        assert!(is_resume_eligible("extracting", true));
+        assert!(
+            is_resume_eligible("completed", true),
+            "force must reprocess even completed docs (D-10 exact semantics)"
+        );
+        assert!(is_resume_eligible("failed", true));
+    }
+
+    /// The reprocess batch is bounded by the SHARED tokio::sync::Semaphore
+    /// (`REPROCESS_SEMAPHORE`), permits const <= 3 (REVIEW-165-04-HIGH, Gemini).
+    #[test]
+    fn test_reprocess_semaphore_bound_is_at_most_three() {
+        // Typed reference proves REPROCESS_SEMAPHORE is a tokio::sync::Semaphore.
+        let sem: &tokio::sync::Semaphore = &REPROCESS_SEMAPHORE;
+        assert!(
+            REPROCESS_MAX_CONCURRENCY <= 3,
+            "batch reprocess concurrency const must be <= 3, got {}",
+            REPROCESS_MAX_CONCURRENCY
+        );
+        assert!(
+            sem.available_permits() <= 3,
+            "shared reprocess Semaphore must expose <= 3 permits"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            REPROCESS_MAX_CONCURRENCY,
+            "the shared Semaphore permit count must match the concurrency const"
+        );
+    }
+
+    /// D-11: a skipped doc carries a per-doc {document_id, status, chunk_count, reason}
+    /// diagnostic in the response (self-diagnosable over MCP, no CloudWatch needed).
+    #[test]
+    fn test_skipped_doc_reason_is_itemized() {
+        // force=false leaves the Pitfall-2 wedge skipped WITH a reason.
+        assert!(!is_resume_eligible("extracting", false));
+        let skip = SkippedDoc {
+            document_id: "doc-wedge".to_string(),
+            status: "extracting".to_string(),
+            chunk_count: 0,
+            reason: format!(
+                "status={}, force not set — only awaiting_schema advances without force=true",
+                "extracting"
+            ),
+        };
+        let json = serde_json::to_value(&skip).unwrap();
+        assert_eq!(json["document_id"], "doc-wedge");
+        assert_eq!(json["status"], "extracting");
+        assert_eq!(json["chunk_count"], 0);
+        assert!(
+            json["reason"].as_str().unwrap().contains("force not set"),
+            "reason must explain WHY the doc was skipped"
+        );
+
+        let resp = ResumeAllResponse {
+            released: 0,
+            skipped: 1,
+            forced: false,
+            skipped_details: vec![skip],
+        };
+        let rjson = serde_json::to_value(&resp).unwrap();
+        assert_eq!(rjson["skipped_details"][0]["document_id"], "doc-wedge");
+        assert_eq!(rjson["forced"], false);
     }
 }

@@ -1920,20 +1920,6 @@ impl DocumentTaskProcessor {
         Ok(())
     }
 
-    /// Resume stub for Phase 33 — walks a parked document through the ledger.
-    ///
-    /// DEPRECATED (Phase 165-04): superseded by
-    /// [`crate::handlers::documents::reprocess_document_from_s3`], which does REAL
-    /// S3-sourced chunk+extract. Still called by `resume_all_documents` until Task 2
-    /// rewires it; removed there.
-    pub(crate) async fn run_resume_stub(&self, document_id: &str) -> TaskResult<()> {
-        self.update_document_status(document_id, "extracting", None)
-            .await?;
-        self.update_document_status(document_id, "completed", None)
-            .await?;
-        Ok(())
-    }
-
     /// Ensure document metadata includes source_type.
     ///
     /// @implements SPEC-002: Unified Ingestion Pipeline
@@ -2978,45 +2964,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_resume_stub_walks_ledger() {
-        // INGEST-STUB: run_resume_stub transitions awaiting_schema → extracting → completed,
-        // writing updated_at at each step. (Phase 165-04: superseded by the real
-        // handler-layer reprocess — removed in Task 2 with the stub itself.)
-        let pipeline = create_test_pipeline();
-        let (kv, vector, vector_registry, graph) = create_test_storages();
-        let pipeline_state = PipelineState::new();
-
-        let doc_id = "test-doc-resume-stub";
-        let metadata_key = format!("{}-metadata", doc_id);
-
-        kv.upsert(&[(
-            metadata_key.clone(),
-            json!({
-                "id": doc_id,
-                "status": "awaiting_schema",
-                "updated_at": "2020-01-01T00:00:00Z"
-            }),
-        )])
-        .await
-        .unwrap();
-
-        let processor = DocumentTaskProcessor::new(
-            pipeline,
-            create_test_llm_provider(),
-            kv.clone(),
-            vector,
-            vector_registry,
-            graph,
-            pipeline_state,
-        );
-
-        let result = processor.run_resume_stub(doc_id).await;
-        assert!(result.is_ok(), "run_resume_stub must succeed");
-
-        let metadata = kv.get_by_id(&metadata_key).await.unwrap().unwrap();
-        assert_eq!(metadata["status"], "completed");
-    }
+    // Phase 165-04: `run_resume_stub` (a documented no-op that flipped status labels with
+    // ZERO chunk/extract work) was DELETED, along with its "stub succeeds with no work"
+    // test. The real reprocess now lives at the handler layer (it reads content from S3
+    // raw_docs, which `DocumentTaskProcessor` does not hold) and is covered by real-work
+    // assertions in `handlers::documents::tests` (chunk_count>0, idempotent replace,
+    // S3-source, upload auto-processing) and `handlers::graph_schema::tests` (force
+    // eligibility, Semaphore bound, D-11 reasons).
 
     #[tokio::test]
     async fn test_provider_failure_marks_failed() {

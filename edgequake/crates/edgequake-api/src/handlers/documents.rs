@@ -1024,6 +1024,32 @@ pub(crate) async fn reprocess_document_from_s3(
     }
 }
 
+/// Phase 165-04 D-11: derive a self-diagnosable reason for a stuck/skipped document so an
+/// agent can diagnose the ingestion pipeline over MCP (list_documents) without CloudWatch.
+/// Returns `None` for healthy docs.
+pub(crate) fn diagnose_doc_reason(status: Option<&str>, chunk_count: usize) -> Option<String> {
+    match status {
+        Some("extracting") | Some("processing") | Some("re_ingesting") if chunk_count == 0 => {
+            Some(
+                "stuck: status=extracting with 0 chunks — never processed; \
+                 run resume-all with force=true to reprocess"
+                    .to_string(),
+            )
+        }
+        Some("failed") => Some(
+            "failed: extraction/embedding error (see error_message); \
+             run resume-all with force=true to retry"
+                .to_string(),
+        ),
+        Some("awaiting_schema") => Some(
+            "parked: workspace schema not approved yet — approve the schema, \
+             then the doc auto-processes (or run resume-all)"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Upload a document for processing.
 ///
 /// # Implements
@@ -1594,6 +1620,7 @@ pub async fn list_documents(
                 content_length: meta.content_length,
                 chunk_count,
                 entity_count: meta.entity_count,
+                reason: diagnose_doc_reason(meta.status.as_deref(), chunk_count),
                 status: meta.status,
                 error_message: meta.error_message,
                 track_id: meta.track_id,
@@ -1629,6 +1656,7 @@ pub async fn list_documents(
             content_length: meta.content_length,
             chunk_count: 0,
             entity_count: meta.entity_count,
+            reason: diagnose_doc_reason(meta.status.as_deref(), 0),
             status: meta.status,
             error_message: meta.error_message,
             track_id: meta.track_id,
@@ -3261,6 +3289,10 @@ pub async fn get_track_status(
                         .get("entity_count")
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize),
+                    reason: diagnose_doc_reason(
+                        obj.get("status").and_then(|v| v.as_str()),
+                        chunk_count,
+                    ),
                     status: obj.get("status").and_then(|v| v.as_str()).map(String::from),
                     error_message: obj
                         .get("error_message")
@@ -4979,6 +5011,7 @@ mod tests {
             content_length: Some(5000),
             chunk_count: 10,
             entity_count: None,
+            reason: None,
             status: Some("completed".to_string()),
             error_message: None,
             track_id: Some("upload_20240101_abc12345".to_string()),
@@ -5014,6 +5047,7 @@ mod tests {
                 content_length: None,
                 chunk_count: 5,
                 entity_count: None,
+                reason: None,
                 status: Some("completed".to_string()),
                 error_message: None,
                 track_id: None,
@@ -5129,6 +5163,7 @@ mod tests {
                 content_length: None,
                 chunk_count: 5,
                 entity_count: Some(3),
+                reason: None,
                 status: Some("completed".to_string()),
                 error_message: None,
                 track_id: Some("upload_20240101_abc12345".to_string()),

@@ -387,6 +387,12 @@ pub struct DocumentSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
 
+    /// Phase 165-04 D-11: self-diagnosable reason a doc is stuck/skipped (e.g. a doc at
+    /// `status=extracting` with `chunk_count=0` that never processed) so an agent can
+    /// diagnose the pipeline over MCP without CloudWatch. `None` for healthy docs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+
     /// Track ID for batch grouping.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
@@ -1178,6 +1184,7 @@ mod tests {
             content_length: Some(5000),
             chunk_count: 10,
             entity_count: None,
+            reason: None,
             status: Some("completed".to_string()),
             error_message: None,
             track_id: Some("upload_20240101_abc12345".to_string()),
@@ -1213,6 +1220,7 @@ mod tests {
                 content_length: None,
                 chunk_count: 5,
                 entity_count: None,
+                reason: None,
                 status: Some("completed".to_string()),
                 error_message: None,
                 track_id: None,
@@ -1328,6 +1336,7 @@ mod tests {
                 content_length: None,
                 chunk_count: 5,
                 entity_count: Some(3),
+                reason: None,
                 status: Some("completed".to_string()),
                 error_message: None,
                 track_id: Some("upload_20240101_abc12345".to_string()),
