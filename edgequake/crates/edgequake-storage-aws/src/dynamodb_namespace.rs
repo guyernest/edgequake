@@ -276,6 +276,60 @@ impl DynamoNamespaceRegistry {
         Ok(record)
     }
 
+    /// Delete a namespace and all of its per-namespace rows.
+    ///
+    /// The inverse of [`create_namespace`](Self::create_namespace): issues a
+    /// `delete_item` for every `NS#{slug}` sort key written across the namespace
+    /// lifecycle (META, CONFIG, DESCRIPTOR, SCHEMA, plus the PREVIEW_REQUEST /
+    /// PREVIEW_RESULT preview rows) and the `NAMESPACES`/{slug} list entry.
+    ///
+    /// `delete_item` is idempotent in DynamoDB — deleting a non-existent item
+    /// succeeds as a no-op — so this method does NOT hard-fail when the
+    /// namespace (or any subset of its rows) is already absent. This makes it
+    /// safe to call as a compensating rollback for a partially-created
+    /// namespace (Phase 165 D-05).
+    ///
+    /// # Arguments
+    ///
+    /// * `slug` - Validated namespace slug
+    pub async fn delete_namespace(&self, slug: &NamespaceSlug) -> Result<()> {
+        let pk = format!("NS#{}", slug.as_str());
+
+        // Delete every NS#{slug} sort key. Includes the create-time set
+        // (META/CONFIG/DESCRIPTOR/SCHEMA) plus the preview rows so no orphaned
+        // per-namespace item is left behind.
+        for sk in [
+            "META",
+            "CONFIG",
+            "DESCRIPTOR",
+            "SCHEMA",
+            "PREVIEW_REQUEST",
+            "PREVIEW_RESULT",
+        ] {
+            self.client
+                .delete_item()
+                .table_name(&self.config.table_name)
+                .key("PK", AttributeValue::S(pk.clone()))
+                .key("SK", AttributeValue::S(sk.to_string()))
+                .send()
+                .await
+                .map_err(dynamo_err)?;
+        }
+
+        // Delete the NAMESPACES list entry for this slug.
+        self.client
+            .delete_item()
+            .table_name(&self.config.table_name)
+            .key("PK", AttributeValue::S("NAMESPACES".to_string()))
+            .key("SK", AttributeValue::S(slug.as_str().to_string()))
+            .send()
+            .await
+            .map_err(dynamo_err)?;
+
+        info!(namespace = slug.as_str(), "Deleted namespace and all per-namespace rows");
+        Ok(())
+    }
+
     /// List all namespaces.
     ///
     /// Queries the NAMESPACES partition to retrieve all namespace slugs and
@@ -1049,6 +1103,15 @@ impl NamespaceRegistry for DynamoNamespaceRegistry {
         description: Option<String>,
     ) -> std::result::Result<NamespaceRecord, NamespaceRegistryError> {
         self.create_namespace(slug, description)
+            .await
+            .map_err(to_registry_error)
+    }
+
+    async fn delete_namespace(
+        &self,
+        slug: &NamespaceSlug,
+    ) -> std::result::Result<(), NamespaceRegistryError> {
+        self.delete_namespace(slug)
             .await
             .map_err(to_registry_error)
     }

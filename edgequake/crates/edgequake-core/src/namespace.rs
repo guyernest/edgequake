@@ -290,6 +290,22 @@ pub trait NamespaceRegistry: Send + Sync {
         description: Option<String>,
     ) -> Result<NamespaceRecord, NamespaceRegistryError>;
 
+    /// Delete a namespace and all of its per-namespace rows.
+    ///
+    /// Removes the full item set written by [`create_namespace`](Self::create_namespace)
+    /// (and any subsequent per-namespace rows): the `NS#{slug}` META, CONFIG,
+    /// DESCRIPTOR, and SCHEMA records plus the `NAMESPACES` list entry for the
+    /// slug. Deleting a row that does not exist is a no-op — this method does
+    /// NOT fail when the namespace (or a subset of its rows) is already absent,
+    /// so it is safe to call as the inverse of a partially-completed create.
+    ///
+    /// Phase 165 (D-05): paired with workspace deletion so a workspace and its
+    /// namespace are removed together, never leaving orphaned namespace metadata.
+    async fn delete_namespace(
+        &self,
+        slug: &NamespaceSlug,
+    ) -> Result<(), NamespaceRegistryError>;
+
     /// List all namespaces.
     async fn list_namespaces(&self) -> Result<Vec<NamespaceListItem>, NamespaceRegistryError>;
 

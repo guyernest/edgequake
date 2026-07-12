@@ -1098,6 +1098,36 @@ pub async fn update_namespace_schema(
         );
     }
 
+    // Phase 36 (schema-discovery agent live-enablement): a store_schema_draft (PATCH)
+    // that supplies real types MUST yield a VISIBLE Proposed draft, even when merging
+    // into a dead status:None row. A timed-out/failed `suggest_namespace_schema` leaves
+    // exactly such a stub (status:None + a `__failed__:` domain_hint), and
+    // schema_proposal_to_body renders status:None as the opaque `None` sentinel
+    // REGARDLESS of entity_types content (schema.rs:135-161) — so WITHOUT this promotion
+    // the agent's just-written schema is silently swallowed by the prior discover
+    // failure (types stored, but hidden from every GET/describe). The fresh-create arm
+    // already sets Proposed (the `unwrap_or_else` base above); this is its merge-path
+    // counterpart. PENDING_SENTINEL was already rejected above (WR-10), so any lingering
+    // sentinel reaching here is a failure marker, cleared so a now-Proposed draft does
+    // not carry a stale failure hint. A deliberately reset-to-empty (parked) namespace
+    // is likewise promoted: supplying types IS an explicit proposal.
+    let has_types = !proposal.entity_types.is_empty() || !proposal.relation_types.is_empty();
+    if types_changed && has_types && proposal.status == SchemaStatus::None {
+        proposal.status = SchemaStatus::Proposed;
+        proposal.reviewed_at = None;
+        if proposal
+            .domain_hint
+            .as_deref()
+            .is_some_and(|h| h.starts_with(FAILED_SENTINEL_PREFIX))
+        {
+            proposal.domain_hint = None;
+        }
+        info!(
+            namespace = slug.as_str(),
+            "store_schema_draft supplied types into a None-status stub; promoted to Proposed (cleared any stale failed sentinel)"
+        );
+    }
+
     // Store merged proposal
     registry
         .store_schema(&slug, &proposal)
@@ -2451,6 +2481,15 @@ mod tests {
             ) -> Result<NamespaceRecord, NamespaceRegistryError> {
                 unimplemented!("not needed for schema tests")
             }
+            async fn delete_namespace(
+                &self,
+                _slug: &NamespaceSlug,
+            ) -> Result<(), NamespaceRegistryError> {
+                // In-memory double: dropping the single stored schema slot is the
+                // inverse of store_schema. Idempotent (clearing an empty slot is a no-op).
+                *self.schema.lock().unwrap() = None;
+                Ok(())
+            }
             async fn list_namespaces(
                 &self,
             ) -> Result<Vec<NamespaceListItem>, NamespaceRegistryError> {
@@ -2686,6 +2725,37 @@ mod tests {
             matches!(body, SchemaResponseBody::None),
             "GET after reset-to-empty returns None body (gate will park, not open)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_memory_registry_delete_namespace_clears_schema() {
+        // Phase 165 Task 1: delete_namespace on the in-memory double drops the
+        // stored schema slot (the inverse of store_schema). After delete,
+        // get_schema returns None — the row is gone, not merely emptied.
+        use edgequake_core::NamespaceRegistry;
+        use test_registry::MemoryNamespaceRegistry;
+
+        let registry = MemoryNamespaceRegistry::new(Some(build_baseline_proposal()));
+        let slug = edgequake_core::NamespaceSlug::parse("test-ns").unwrap();
+
+        // Seeded schema is present before deletion.
+        assert!(
+            registry.get_schema(&slug).await.unwrap().is_some(),
+            "baseline schema present before delete"
+        );
+
+        registry.delete_namespace(&slug).await.unwrap();
+
+        assert!(
+            registry.get_schema(&slug).await.unwrap().is_none(),
+            "get_schema returns None after delete_namespace"
+        );
+
+        // Idempotent: deleting again on an already-empty slot is a no-op.
+        registry
+            .delete_namespace(&slug)
+            .await
+            .expect("second delete_namespace is a no-op");
     }
 
     #[tokio::test]
@@ -3558,6 +3628,68 @@ mod tests {
             "editing an Approved schema must demote it back to Proposed (re-approval required)"
         );
         assert_eq!(stored.reviewed_at, None, "reviewed_at must be cleared on demotion");
+    }
+
+    #[tokio::test]
+    async fn test_update_namespace_schema_promotes_none_stub_to_proposed() {
+        // Phase 36: a failed/timed-out suggest_namespace_schema leaves a status:None stub
+        // (with a `__failed__:` domain_hint). A subsequent store_schema_draft (PATCH) that
+        // supplies real types must PROMOTE that stub to Proposed AND clear the stale failure
+        // sentinel — otherwise schema_proposal_to_body renders status:None as the opaque
+        // `None` sentinel and the agent's just-written schema is invisible to every read.
+        use std::sync::Arc;
+        use test_registry::MemoryNamespaceRegistry;
+
+        let existing = SchemaProposal {
+            status: SchemaStatus::None,
+            entity_types: vec![],
+            relation_types: vec![],
+            sample_size: 0,
+            total_documents: 0,
+            domain_hint: Some(format!(
+                "{} Schema discover timed out after 25s",
+                FAILED_SENTINEL_PREFIX
+            )),
+            proposed_at: 1700000000000,
+            reviewed_at: None,
+            sampling_metadata: None,
+        };
+        let registry = Arc::new(MemoryNamespaceRegistry::new(Some(existing)));
+        let shared_registry: edgequake_core::SharedNamespaceRegistry = registry.clone();
+        let state = AppState::test_state().with_namespace_registry(shared_registry);
+        let slug = "test-ns".to_string();
+
+        let body = PatchSchemaRequest {
+            entity_types: Some(vec![EntityTypeProposal {
+                name: "MCP_SERVER".to_string(),
+                description: "an MCP server".to_string(),
+                frequency: 1,
+                is_baseline: false,
+            }]),
+            relation_types: None,
+        };
+        let result = update_namespace_schema(State(state), Path(slug), Json(body)).await;
+        assert!(
+            result.is_ok(),
+            "PATCH supplying types into a None stub must succeed: {:?}",
+            result.err()
+        );
+
+        let stored = registry.get_stored().expect("row present");
+        assert_eq!(
+            stored.status,
+            SchemaStatus::Proposed,
+            "supplying real types into a None-status stub must promote it to Proposed (else the draft is hidden)"
+        );
+        assert_eq!(
+            stored.entity_types.len(),
+            1,
+            "the caller-supplied entity type must be stored"
+        );
+        assert_eq!(
+            stored.domain_hint, None,
+            "the stale __failed__ sentinel must be cleared on promotion"
+        );
     }
 
     #[tokio::test]
