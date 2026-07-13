@@ -90,7 +90,7 @@ pub struct StoreExtractionsRequest {
     pub relations: Vec<ExtractedRelation>,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ExtractedEntity {
     pub name: String,
     pub r#type: String,
@@ -98,13 +98,45 @@ pub struct ExtractedEntity {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ExtractedRelation {
     pub source: String,
     pub target: String,
     pub r#type: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// Durable per-document extraction event-log record (Phase 165.1).
+///
+/// Written as ONE S3 object per document at
+/// `extractions/{tenant_id}/{workspace_id}/{namespace}/{document_id}.json` via
+/// `state.raw_docs` (S3-as-record, Phase 143 precedent). The graph backend is a rebuildable
+/// MATERIALIZED VIEW of these records — `rehydrate_extractions` replays them after a
+/// graph-store loss (e.g. in-memory backend + Lambda container recycle; live incident
+/// 2026-07-13: entity_count 38 → 0).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ExtractionLogRecord {
+    pub namespace: String,
+    #[serde(default)]
+    pub entities: Vec<ExtractedEntity>,
+    #[serde(default)]
+    pub relations: Vec<ExtractedRelation>,
+    /// RFC3339 timestamp of the store_extractions call that wrote this record.
+    pub stored_at: String,
+    pub workspace_id: String,
+    pub tenant_id: String,
+    pub document_id: String,
+}
+
+/// Build the event-log S3 key for one document's extraction payload.
+fn extraction_log_key(
+    tenant_id: &str,
+    workspace_id: &str,
+    namespace: &str,
+    document_id: &str,
+) -> String {
+    format!("extractions/{tenant_id}/{workspace_id}/{namespace}/{document_id}.json")
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -257,6 +289,41 @@ pub(crate) async fn store_extractions_core(
         }
     }
 
+    let now = Utc::now().to_rfc3339();
+
+    // 1.5 EVENT LOG (Phase 165.1): persist the FULL payload as ONE S3 object per document
+    //     BEFORE any embed/graph work. This object is the durable record of the extraction —
+    //     graph backends are rebuildable materialized views of it (`rehydrate_extractions`).
+    //     Idempotent overwrite per document (matches this endpoint's replay semantics).
+    //     FAIL-LOUD: persistence failure aborts the call — the document must NOT be marked
+    //     `completed` when its extraction payload is not durably recorded.
+    edgequake_storage_aws::RawDocsStorage::validate_segment("namespace", &req.namespace)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    edgequake_storage_aws::RawDocsStorage::validate_segment("document_id", document_id)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let log_key = extraction_log_key(&tenant_id_str, &workspace_id_str, &req.namespace, document_id);
+    let log_record = ExtractionLogRecord {
+        namespace: req.namespace.clone(),
+        entities: req.entities.clone(),
+        relations: req.relations.clone(),
+        stored_at: now.clone(),
+        workspace_id: workspace_id_str.clone(),
+        tenant_id: tenant_id_str.clone(),
+        document_id: document_id.to_string(),
+    };
+    let log_bytes = serde_json::to_vec(&log_record).map_err(|e| {
+        ApiError::Internal(format!("failed to serialize extraction event-log record: {e}"))
+    })?;
+    state
+        .raw_docs
+        .put_bytes(&log_key, log_bytes, "application/json")
+        .await
+        .map_err(|e| {
+            ApiError::Internal(format!(
+                "failed to persist extraction event log '{log_key}': {e}"
+            ))
+        })?;
+
     // 2. Resolve the per-workspace vector storage (same table/dimension chunk embeddings
     //    already use) — never the global `state.vector_storage`.
     let vector_storage = get_workspace_vector_storage_strict(state, &workspace_id_str).await?;
@@ -280,28 +347,11 @@ pub(crate) async fn store_extractions_core(
         )));
     }
 
-    let now = Utc::now().to_rfc3339();
-
-    // 4. Per-entity upsert_node + vector upsert (scoped ids — see module doc).
+    // 4. Per-entity vector upsert (scoped ids — see module doc). Embedding behavior is
+    //    UNCHANGED by the Phase 165.1 refactor: ONE batch embed above, one vector upsert per
+    //    entity here. Vector writes happen ONLY on this live path — never during rehydration.
     for (entity, embedding) in req.entities.iter().zip(embeddings.into_iter()) {
         let normalized_name = normalize_entity_name(&entity.name);
-        let node_id = scoped_node_id(&workspace_id_str, &req.namespace, &normalized_name);
-
-        let mut properties: HashMap<String, serde_json::Value> = HashMap::new();
-        // Write BOTH `type` (interface spec's literal field name) and `entity_type` (the
-        // field name `snapshot_export.rs::write_graph_files` / `node_to_entity_response`
-        // actually read) so the exported snapshot's entity_types set populates correctly
-        // (D-14 gate — nonzero entities for every approved schema type).
-        properties.insert("type".to_string(), json!(entity.r#type));
-        properties.insert("entity_type".to_string(), json!(entity.r#type));
-        properties.insert("description".to_string(), json!(entity.description));
-        properties.insert("name".to_string(), json!(normalized_name));
-        properties.insert("tenant_id".to_string(), json!(tenant_id_str));
-        properties.insert("workspace_id".to_string(), json!(workspace_id_str));
-        properties.insert("updated_at".to_string(), json!(now));
-
-        state.graph_storage.upsert_node(&node_id, properties).await?;
-
         let vector_id = scoped_vector_id(&workspace_id_str, &req.namespace, &normalized_name);
         let vector_metadata = json!({
             "type": "entity",
@@ -315,34 +365,17 @@ pub(crate) async fn store_extractions_core(
             .await?;
     }
 
-    // 5. Per-relation upsert_edge — latest-write-wins per (source, target) pair (see module doc).
-    for relation in &req.relations {
-        let source_id = scoped_node_id(
-            &workspace_id_str,
-            &req.namespace,
-            &normalize_entity_name(&relation.source),
-        );
-        let target_id = scoped_node_id(
-            &workspace_id_str,
-            &req.namespace,
-            &normalize_entity_name(&relation.target),
-        );
-
-        let mut edge_properties: HashMap<String, serde_json::Value> = HashMap::new();
-        // Same dual-write rationale as entities: `type` (interface spec) + `relation_type`
-        // (what `snapshot_export.rs::write_graph_files` actually reads).
-        edge_properties.insert("type".to_string(), json!(relation.r#type));
-        edge_properties.insert("relation_type".to_string(), json!(relation.r#type));
-        edge_properties.insert("description".to_string(), json!(relation.description));
-        edge_properties.insert("tenant_id".to_string(), json!(tenant_id_str));
-        edge_properties.insert("workspace_id".to_string(), json!(workspace_id_str));
-        edge_properties.insert("updated_at".to_string(), json!(now));
-
-        state
-            .graph_storage
-            .upsert_edge(&source_id, &target_id, edge_properties)
-            .await?;
-    }
+    // 5. Materialize graph nodes + edges — SHARED with the rehydration/replay path.
+    materialize_extractions_to_graph(
+        state,
+        &workspace_id_str,
+        &tenant_id_str,
+        &req.namespace,
+        &req.entities,
+        &req.relations,
+        &now,
+    )
+    .await?;
 
     // 6. On success ONLY: mark the document `completed` — the ONLY writer of this status
     //    (165.1-01 reserved `STATUS_CHUNKED` == ready-for-extraction; `completed` == this
@@ -377,6 +410,72 @@ pub(crate) async fn store_extractions_core(
 }
 
 // ============================================================================
+// Graph materialization (shared: live write path + rehydration/replay path)
+// ============================================================================
+
+/// Upsert graph nodes + edges for one extraction payload with the EXACT id scoping the
+/// live endpoint uses (`{workspace_id}:{namespace}:{NORMALIZED_NAME}`) and the dual
+/// `type`/`entity_type` (`type`/`relation_type`) property writes (see module doc).
+///
+/// Graph writes ONLY — no embedding, no vector upserts, no document-status transition.
+/// Called from `store_extractions_core` (live) and `rehydrate_extractions` (replay).
+#[allow(clippy::too_many_arguments)]
+async fn materialize_extractions_to_graph(
+    state: &AppState,
+    workspace_id: &str,
+    tenant_id: &str,
+    namespace: &str,
+    entities: &[ExtractedEntity],
+    relations: &[ExtractedRelation],
+    now: &str,
+) -> ApiResult<()> {
+    for entity in entities {
+        let normalized_name = normalize_entity_name(&entity.name);
+        let node_id = scoped_node_id(workspace_id, namespace, &normalized_name);
+
+        let mut properties: HashMap<String, serde_json::Value> = HashMap::new();
+        // Write BOTH `type` (interface spec's literal field name) and `entity_type` (the
+        // field name `snapshot_export.rs::write_graph_files` / `node_to_entity_response`
+        // actually read) so the exported snapshot's entity_types set populates correctly
+        // (D-14 gate — nonzero entities for every approved schema type).
+        properties.insert("type".to_string(), json!(entity.r#type));
+        properties.insert("entity_type".to_string(), json!(entity.r#type));
+        properties.insert("description".to_string(), json!(entity.description));
+        properties.insert("name".to_string(), json!(normalized_name));
+        properties.insert("tenant_id".to_string(), json!(tenant_id));
+        properties.insert("workspace_id".to_string(), json!(workspace_id));
+        properties.insert("updated_at".to_string(), json!(now));
+
+        state.graph_storage.upsert_node(&node_id, properties).await?;
+    }
+
+    // Per-relation upsert_edge — latest-write-wins per (source, target) pair (see module doc).
+    for relation in relations {
+        let source_id =
+            scoped_node_id(workspace_id, namespace, &normalize_entity_name(&relation.source));
+        let target_id =
+            scoped_node_id(workspace_id, namespace, &normalize_entity_name(&relation.target));
+
+        let mut edge_properties: HashMap<String, serde_json::Value> = HashMap::new();
+        // Same dual-write rationale as entities: `type` (interface spec) + `relation_type`
+        // (what `snapshot_export.rs::write_graph_files` actually reads).
+        edge_properties.insert("type".to_string(), json!(relation.r#type));
+        edge_properties.insert("relation_type".to_string(), json!(relation.r#type));
+        edge_properties.insert("description".to_string(), json!(relation.description));
+        edge_properties.insert("tenant_id".to_string(), json!(tenant_id));
+        edge_properties.insert("workspace_id".to_string(), json!(workspace_id));
+        edge_properties.insert("updated_at".to_string(), json!(now));
+
+        state
+            .graph_storage
+            .upsert_edge(&source_id, &target_id, edge_properties)
+            .await?;
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // Rehydration (extraction-payload event log → graph materialized view)
 // ============================================================================
 
@@ -385,17 +484,64 @@ pub(crate) async fn store_extractions_core(
 /// Lists `extractions/{tenant_id}/{workspace_id}/` in the raw-docs bucket, loads each
 /// per-document payload object, and re-materializes graph nodes/edges through the same
 /// write path as the live endpoint. Rehydration NEVER re-embeds — entity vectors already
-/// persist durably in S3 Vectors from the original `store_extractions` call.
+/// persist durably in S3 Vectors from the original `store_extractions` call, so replay
+/// writes graph nodes/edges ONLY (this fn does not even take an embedding provider).
 ///
-/// Returns the number of logged documents replayed.
+/// Returns the number of logged documents replayed. Zero logged objects is a no-op `Ok(0)`.
 pub(crate) async fn rehydrate_extractions(
     state: &AppState,
     workspace: &Workspace,
 ) -> ApiResult<usize> {
-    let _ = (state, workspace);
-    Err(ApiError::Internal(
-        "rehydrate_extractions: not implemented".to_string(),
-    ))
+    let workspace_id_str = workspace.workspace_id.to_string();
+    let tenant_id_str = workspace.tenant_id.to_string();
+    let prefix = format!("extractions/{tenant_id_str}/{workspace_id_str}/");
+
+    let objects = state.raw_docs.list_raw_docs(&prefix).await.map_err(|e| {
+        ApiError::Internal(format!(
+            "rehydrate_extractions: failed to list event log under '{prefix}': {e}"
+        ))
+    })?;
+
+    let mut replayed = 0usize;
+    for object in &objects {
+        let bytes = state.raw_docs.get_object(&object.key).await.map_err(|e| {
+            ApiError::Internal(format!(
+                "rehydrate_extractions: failed to load '{}': {e}",
+                object.key
+            ))
+        })?;
+        let record: ExtractionLogRecord = serde_json::from_slice(&bytes).map_err(|e| {
+            ApiError::Internal(format!(
+                "rehydrate_extractions: failed to parse '{}': {e}",
+                object.key
+            ))
+        })?;
+
+        // Scope ids from the AUTHORITATIVE workspace (not the record body) — the prefix
+        // already guarantees tenant/workspace ownership; this keeps a tampered body from
+        // writing outside the workspace's id space.
+        let now = Utc::now().to_rfc3339();
+        materialize_extractions_to_graph(
+            state,
+            &workspace_id_str,
+            &tenant_id_str,
+            &record.namespace,
+            &record.entities,
+            &record.relations,
+            &now,
+        )
+        .await?;
+        replayed += 1;
+    }
+
+    info!(
+        workspace_id = %workspace_id_str,
+        tenant_id = %tenant_id_str,
+        documents_replayed = replayed,
+        "rehydrate_extractions: replayed extraction event log into graph storage"
+    );
+
+    Ok(replayed)
 }
 
 // ============================================================================

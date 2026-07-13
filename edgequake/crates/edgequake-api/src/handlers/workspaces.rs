@@ -2312,6 +2312,21 @@ pub async fn rebuild_knowledge_graph(
         (documents_queued, total_chunks)
     };
 
+    // 9.5. Replay the extraction-payload event log (Phase 165.1). Agent-extracted
+    // entities/relations stored via `store_extractions` are NOT reproduced by the queued
+    // pipeline reprocess tasks above — they are re-materialized from the durable
+    // per-document payload objects (`extractions/{tenant}/{ws}/{ns}/{doc}.json` in the
+    // raw-docs bucket). This makes the graph backend a rebuildable materialized view:
+    // after the clear in step 5, extraction-derived nodes/edges come back from the log
+    // (no re-embedding — entity vectors already persist in S3 Vectors).
+    let extractions_rehydrated =
+        crate::handlers::store_extractions::rehydrate_extractions(&state, &workspace).await?;
+    info!(
+        workspace_id = %workspace_id,
+        extractions_rehydrated = extractions_rehydrated,
+        "Extraction event log replayed into graph storage"
+    );
+
     // 10. Build response
     let estimated_time = if documents_queued > 0 {
         // Estimate: ~2 seconds per document (extraction + embedding).

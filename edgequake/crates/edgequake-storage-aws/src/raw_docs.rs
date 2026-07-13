@@ -483,6 +483,24 @@ impl RawDocsStorage {
     ///
     /// Returns `AwsStorageError::S3Error` on any SDK error.
     pub async fn list_raw_docs(&self, prefix: &str) -> Result<Vec<RawObject>, AwsStorageError> {
+        // Phase 165.1: empty bucket → list from the in-memory store (unit-test / in-memory
+        // path), mirroring the Phase 165-04 pattern in put_bytes/get_object/delete_object.
+        if self.bucket.is_empty() {
+            let mem = self.mem.lock().expect("raw-docs in-memory lock poisoned");
+            let mut objects: Vec<RawObject> = mem
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, bytes)| RawObject {
+                    key: key.clone(),
+                    size: bytes.len() as i64,
+                    last_modified: None,
+                })
+                .collect();
+            // HashMap iteration order is unspecified — sort for deterministic listings.
+            objects.sort_by(|a, b| a.key.cmp(&b.key));
+            return Ok(objects);
+        }
+
         let mut objects: Vec<RawObject> = Vec::new();
         let mut token: Option<String> = None;
 
@@ -684,6 +702,34 @@ mod tests {
         let objects = reader.list_raw_docs("t/w/ns/").await.unwrap();
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].size, 12, "size must equal byte length");
+    }
+
+    #[tokio::test]
+    async fn raw_docs_storage_mem_mode_list_filters_by_prefix() {
+        // Phase 165.1: empty-bucket RawDocsStorage must support list_raw_docs against the
+        // in-memory store so the extraction-rehydration path is unit-testable end-to-end.
+        let storage = RawDocsStorage::new(String::new()).await;
+        storage
+            .put_bytes("extractions/t1/w1/ns/doc-a.json", b"{}".to_vec(), "application/json")
+            .await
+            .unwrap();
+        storage
+            .put_bytes("extractions/t1/w1/ns/doc-b.json", b"{}".to_vec(), "application/json")
+            .await
+            .unwrap();
+        storage
+            .put_bytes("extractions/t2/w2/ns/doc-c.json", b"{}".to_vec(), "application/json")
+            .await
+            .unwrap();
+
+        let objects = storage.list_raw_docs("extractions/t1/w1/").await.unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].key, "extractions/t1/w1/ns/doc-a.json");
+        assert_eq!(objects[1].key, "extractions/t1/w1/ns/doc-b.json");
+        assert_eq!(objects[0].size, 2);
+
+        let none = storage.list_raw_docs("extractions/t3/").await.unwrap();
+        assert!(none.is_empty());
     }
 
     #[tokio::test]
