@@ -493,8 +493,11 @@ async fn main() -> anyhow::Result<()> {
                         )
                     })?;
 
-                let embedding_provider =
-                    create_embedding_provider(&api_key, &config.embedding_model)?;
+                let embedding_provider = create_embedding_provider(
+                    &api_key,
+                    &config.embedding_model,
+                    config.embedding_dimension as usize,
+                )?;
                 stages::embed::run_embed(
                     &config,
                     embedding_provider,
@@ -532,8 +535,11 @@ async fn main() -> anyhow::Result<()> {
                         cached
                     } else {
                         info!("No cached embed results, running embed phase");
-                        let embedding_provider =
-                            create_embedding_provider(&api_key, &config.embedding_model)?;
+                        let embedding_provider = create_embedding_provider(
+                            &api_key,
+                            &config.embedding_model,
+                            config.embedding_dimension as usize,
+                        )?;
                         stages::embed::run_embed(
                             &config,
                             embedding_provider,
@@ -738,7 +744,11 @@ async fn run_full_pipeline(
     } else {
         api_key.to_string()
     };
-    let embedding_provider = create_embedding_provider(&embed_api_key, &config.embedding_model)?;
+    let embedding_provider = create_embedding_provider(
+        &embed_api_key,
+        &config.embedding_model,
+        config.embedding_dimension as usize,
+    )?;
     let embed_result = stages::embed::run_embed(
         config,
         embedding_provider,
@@ -903,11 +913,34 @@ async fn run_full_pipeline(
     Ok(())
 }
 
+/// D-11 (Phase 165.1, threat T-165.1-02-03): reconcile an embedding model's
+/// canonical output dimension against `configured_dimension` (the S3 vector
+/// index's configured dimension) using the same D-09 allowlist gate as the
+/// create/update/export seams.
+///
+/// Pure — no I/O — callable from both `create_embedding_provider` and
+/// `create_storage_backends` so neither seam can silently build a
+/// wrong-dimension S3 vector index (the 907-vs-938 disagreement: the
+/// provider was built from `config.embedding_model` alone, the index was
+/// sized from `config.embedding_dimension` alone, and the two were never
+/// cross-checked).
+fn check_embedding_dimension_consistency(model: &str, configured_dimension: usize) -> anyhow::Result<()> {
+    edgequake_core::validate_embedding_triple("openai", model, configured_dimension)
+        .map_err(|e| anyhow::anyhow!("Embedding config validation failed: {e}"))
+}
+
 /// Create an embedding provider from the API key and model.
+///
+/// D-11: validates `model` against `expected_dimension` (the S3 vector
+/// index's configured dimension) BEFORE constructing the provider — see
+/// [`check_embedding_dimension_consistency`].
 fn create_embedding_provider(
     api_key: &str,
     model: &str,
+    expected_dimension: usize,
 ) -> anyhow::Result<std::sync::Arc<dyn edgequake_llm::traits::EmbeddingProvider>> {
+    check_embedding_dimension_consistency(model, expected_dimension)?;
+
     let provider =
         edgequake_llm::providers::openai::OpenAIProvider::new(api_key).with_embedding_model(model);
     Ok(std::sync::Arc::new(provider))
@@ -923,6 +956,12 @@ async fn create_storage_backends(
     std::sync::Arc<dyn edgequake_storage::traits::VectorStorage>,
     std::sync::Arc<dyn edgequake_storage::traits::KVStorage>,
 )> {
+    // D-11: catches the Command::Store cache-hit path, where cached embed
+    // results mean create_embedding_provider (and its check) is never
+    // called — this is the only remaining seam that would otherwise
+    // silently build a wrong-dimension S3 vector index.
+    check_embedding_dimension_consistency(&config.embedding_model, config.embedding_dimension as usize)?;
+
     let aws_config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
 
     // Vector storage: S3 Vectors if configured, otherwise in-memory
@@ -1684,7 +1723,10 @@ mod tests {
     fn test_create_embedding_provider_rejects_dimension_disagreement() {
         // 907-vs-938 disagreement: the model implies 1536, the configured S3
         // index dimension says 768 — must be reconciled (rejected), not built.
+        // (`.map(|_| ())` first: `Arc<dyn EmbeddingProvider>` isn't `Debug`,
+        // so `expect_err` can't be called on the raw Result.)
         let err = create_embedding_provider("fake-api-key", "text-embedding-3-small", 768)
+            .map(|_| ())
             .expect_err("model/index-dimension disagreement must be rejected");
         let msg = err.to_string();
         assert!(

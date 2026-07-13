@@ -43,7 +43,7 @@ use edgequake_core::snapshot::{
     SnapshotVectorRecord, BM25_FILE, CHUNKS_FILE, DOCUMENTS_FILE, ENTITIES_FILE, MANIFEST_FILE,
     RELATIONSHIPS_FILE, SNAPSHOT_SCHEMA_VERSION, VECTORS_FILE,
 };
-use edgequake_core::types::Workspace;
+use edgequake_core::types::{validate_embedding_triple, Workspace};
 use edgequake_llm::traits::EmbeddingProvider;
 use edgequake_storage::traits::{GraphStorage, KVStorage, VectorStorage};
 // S3 publish branch (Defect 2a — reached via edgequake-storage-aws's re-exports, NO
@@ -297,6 +297,18 @@ pub async fn export_workspace_snapshot(
     if snapshot_uri.contains("..") {
         bail!("snapshot_uri must not contain '..' path-traversal sequences");
     }
+
+    // D-11 (Phase 165.1, threat T-165.1-02-02): REFUSE to export a manifest
+    // whose embedding triple is invalid/mismatched — never warn-and-continue.
+    // Checked before any storage read or file staging so an invalid config
+    // never ships (the exact `embeddinggemma`/768 seed-bug shape that would
+    // otherwise corrupt the downstream 164 bake).
+    validate_embedding_triple(
+        &workspace.embedding_provider,
+        &workspace.embedding_model,
+        workspace.embedding_dimension,
+    )
+    .map_err(|e| anyhow::anyhow!("Refusing to export snapshot: {e}"))?;
 
     let workspace_id = workspace.workspace_id.to_string();
     info!(
