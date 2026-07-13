@@ -1002,6 +1002,132 @@ pub(crate) async fn reprocess_document_from_s3(
                 .sum();
             let chunk_count = result.chunks.len();
 
+            // 165.1 live-bug fix (masking): a pipeline run that produced ZERO chunks is
+            // a FAILURE (nothing usable was produced) — never a `chunked` success. On
+            // the live 34-doc resume this masking hid the missing-persistence bug below.
+            if chunk_count == 0 {
+                let msg = format!(
+                    "reprocess produced 0 chunks for document {} (raw content empty or \
+                     chunker yielded nothing)",
+                    document_id
+                );
+                let mut fail_metadata = state
+                    .kv_storage
+                    .get_by_id(&metadata_key)
+                    .await?
+                    .unwrap_or_else(|| metadata.clone());
+                if let Some(obj) = fail_metadata.as_object_mut() {
+                    obj.insert("status".to_string(), serde_json::json!("failed"));
+                    obj.insert("error".to_string(), serde_json::json!(msg));
+                    obj.insert("error_message".to_string(), serde_json::json!(msg));
+                    obj.insert("chunk_count".to_string(), serde_json::json!(0));
+                    obj.insert(
+                        "updated_at".to_string(),
+                        serde_json::json!(Utc::now().to_rfc3339()),
+                    );
+                }
+                state
+                    .kv_storage
+                    .upsert(&[(metadata_key, fail_metadata)])
+                    .await?;
+                return Err(ApiError::Internal(msg));
+            }
+
+            // 165.1 live-bug fix (persistence): PERSIST the pipeline outputs. The async
+            // TaskProcessor path does this in processor.rs ("Store chunks in KV storage"
+            // + "Store chunk embeddings in vector storage"); this sync path previously
+            // wrote ONLY metadata counts — chunks and paid-for embeddings were dropped,
+            // so list_documents/get_document_chunks/stats all read 0 while metadata said
+            // chunk_count>0 (live dev, 2026-07-13).
+            let chunk_records: Vec<(String, serde_json::Value)> = result
+                .chunks
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        serde_json::json!({
+                            "content": c.content,
+                            "document_id": document_id,
+                            "index": c.index,
+                        }),
+                    )
+                })
+                .collect();
+            if let Err(e) = state.kv_storage.upsert(&chunk_records).await {
+                let msg = format!("Failed to store chunks for {}: {}", document_id, e);
+                let mut fail_metadata = state
+                    .kv_storage
+                    .get_by_id(&metadata_key)
+                    .await?
+                    .unwrap_or_else(|| metadata.clone());
+                if let Some(obj) = fail_metadata.as_object_mut() {
+                    obj.insert("status".to_string(), serde_json::json!("failed"));
+                    obj.insert("error".to_string(), serde_json::json!(msg));
+                    obj.insert("error_message".to_string(), serde_json::json!(msg));
+                    obj.insert(
+                        "updated_at".to_string(),
+                        serde_json::json!(Utc::now().to_rfc3339()),
+                    );
+                }
+                state
+                    .kv_storage
+                    .upsert(&[(metadata_key, fail_metadata)])
+                    .await?;
+                return Err(ApiError::Internal(msg));
+            }
+
+            // Chunk embeddings → the WORKSPACE vector storage (same handle the
+            // idempotency cleanup above used) — required for semantic search and the
+            // snapshot export's VECTORS_FILE. Mirrors processor.rs's per-chunk metadata
+            // shape ({type:"chunk", document_id, index, content, tenant/workspace}).
+            let embeddings_produced = result
+                .chunks
+                .iter()
+                .filter(|c| c.embedding.is_some())
+                .count();
+            if embeddings_produced > 0 {
+                if let Some(vs) = vector_storage.as_ref() {
+                    let doc_tenant_id = metadata.get("tenant_id").and_then(|v| v.as_str());
+                    let mut stored = 0usize;
+                    for chunk in &result.chunks {
+                        if let Some(embedding) = &chunk.embedding {
+                            let mut vmeta = serde_json::json!({
+                                "type": "chunk",
+                                "document_id": document_id,
+                                "index": chunk.index,
+                                "content": chunk.content,
+                                "workspace_id": workspace_id,
+                            });
+                            if let Some(tid) = doc_tenant_id {
+                                vmeta["tenant_id"] = serde_json::json!(tid);
+                            }
+                            if vs
+                                .upsert(&[(chunk.id.clone(), embedding.clone(), vmeta)])
+                                .await
+                                .is_ok()
+                            {
+                                stored += 1;
+                            }
+                        }
+                    }
+                    if stored < embeddings_produced {
+                        warn!(
+                            document_id = %document_id,
+                            stored,
+                            produced = embeddings_produced,
+                            "reprocess: some chunk embeddings failed to store in vector storage"
+                        );
+                    }
+                } else {
+                    warn!(
+                        document_id = %document_id,
+                        produced = embeddings_produced,
+                        "reprocess: chunk embeddings produced but workspace vector storage \
+                         unavailable — embeddings NOT persisted"
+                    );
+                }
+            }
+
             let mut final_metadata = state
                 .kv_storage
                 .get_by_id(&metadata_key)
@@ -6342,6 +6468,159 @@ mod tests {
             "success must write the honest '{}' status, never 'completed' (which implies \
              extraction ran — reserved for the store_extractions write-back path)",
             STATUS_CHUNKED
+        );
+    }
+
+    // =========================================================================
+    // 165.1 live-bug fix — reprocess must PERSIST its pipeline outputs.
+    //
+    // Found live on dev (2026-07-13): resume_all(force) marked all 34 help docs
+    // `chunked` with metadata chunk_count=1, but list_documents/get_document_chunks/
+    // get_workspace_stats all showed 0 — because reprocess_document_from_s3 ran
+    // pipeline.process (in-memory) and wrote ONLY metadata counts, never the
+    // `{doc}-chunk-{i}` KV records nor the chunk-embedding vectors that the
+    // TaskProcessor path persists (processor.rs "Store chunks in KV storage" +
+    // "Store chunk embeddings in vector storage"). Chunks and freshly-paid OpenAI
+    // embeddings were dropped on the floor. These tests lock in the persistence
+    // contract the sync path (upload auto-processing / resume / resume-all) must
+    // share with the async path.
+    // =========================================================================
+
+    /// RED until reprocess persists chunk KV records + chunk embeddings: after a
+    /// successful reprocess, the SAME storage get_document_chunks reads must contain
+    /// the chunk text, and the workspace vector storage must hold the chunk vectors.
+    #[tokio::test]
+    async fn test_reprocess_persists_chunk_records_and_embeddings() {
+        let state = new_memory_state_no_extractor().await;
+        // A REAL workspace WITH the mock embedding provider so create_workspace_pipeline
+        // attaches embeddings (chunks carry vectors) and get_workspace_vector_storage_strict
+        // resolves — mirrors state.rs's create_workspace_pipeline_never_builds_extractor
+        // test. (gdc_fixture_workspace passes no embedding config, which falls back to the
+        // embedding-free global pipeline — no vectors would be produced at all.)
+        let tenant = state
+            .workspace_service
+            .create_tenant(edgequake_core::types::Tenant::new(
+                "Reprocess Persist Tenant",
+                "tenant-reprocess-persist",
+            ))
+            .await
+            .expect("create tenant");
+        let mut request = edgequake_core::CreateWorkspaceRequest::new("reprocess-persist-ws");
+        request.slug = Some("reprocess-persist".to_string());
+        request.embedding_provider = Some("mock".to_string());
+        request.embedding_model = Some("mock-embedding".to_string());
+        request.embedding_dimension = Some(1536);
+        let ws = state
+            .workspace_service
+            .create_workspace(tenant.tenant_id, request)
+            .await
+            .expect("create workspace");
+        let ws_id = ws.workspace_id.to_string();
+        let doc_id = "reprocess-persist-doc";
+        seed_uploaded_doc(&state, &ws_id, doc_id, "failed", &reprocess_test_content()).await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = reprocess_document_from_s3(&state, &ws_id, doc_id, &meta)
+            .await
+            .expect("reprocess must succeed");
+        assert!(outcome.chunk_count > 0, "sanity: pipeline must produce chunks");
+
+        // (1) Chunk KV records persisted — the exact records get_document_chunks reads.
+        let chunk0 = state
+            .kv_storage
+            .get_by_id(&format!("{}-chunk-0", doc_id))
+            .await
+            .unwrap()
+            .expect("chunk-0 KV record must be PERSISTED by reprocess (live 34-doc bug)");
+        assert_eq!(
+            chunk0.get("document_id").and_then(|v| v.as_str()),
+            Some(doc_id)
+        );
+        assert!(
+            !chunk0
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .is_empty(),
+            "persisted chunk record must carry the chunk text"
+        );
+
+        // (2) End-to-end: get_document_chunks returns the text right after reprocess.
+        let response = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, doc_id.to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: None }),
+        )
+        .await
+        .expect("get_document_chunks must succeed")
+        .0;
+        assert_eq!(
+            response.total_chunks, outcome.chunk_count as i64,
+            "persisted chunk count must match the reprocess outcome"
+        );
+        assert!(
+            !response.chunks[0].text.is_empty(),
+            "chunk text must round-trip through get_document_chunks"
+        );
+
+        // (3) Chunk embeddings persisted to the WORKSPACE vector storage.
+        let vector_storage = get_workspace_vector_storage_strict(&state, &ws_id)
+            .await
+            .expect("workspace vector storage must resolve");
+        let vec0 = vector_storage
+            .get_by_id(&format!("{}-chunk-0", doc_id))
+            .await
+            .expect("vector get_by_id must succeed");
+        assert!(
+            vec0.is_some(),
+            "chunk-0 embedding must be PERSISTED to workspace vector storage (live 34-doc bug)"
+        );
+    }
+
+    /// RED until the 0-chunk masking is fixed: a reprocess whose pipeline yields
+    /// ZERO chunks (empty raw content) must mark the doc `failed` — not a false
+    /// `chunked` success (the live bug wrote status=chunked with nothing persisted).
+    #[tokio::test]
+    async fn test_reprocess_zero_chunks_marks_failed_not_chunked() {
+        let state = new_memory_state_no_extractor().await;
+        let ws = gdc_fixture_workspace(&state, "reprocess-zero").await;
+        let ws_id = ws.workspace_id.to_string();
+        let doc_id = "reprocess-zero-doc";
+        // Whitespace-only content → chunker legitimately yields 0 chunks.
+        seed_uploaded_doc(&state, &ws_id, doc_id, "failed", "   \n\n   ").await;
+
+        let meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let result = reprocess_document_from_s3(&state, &ws_id, doc_id, &meta).await;
+
+        let final_meta = state
+            .kv_storage
+            .get_by_id(&format!("{}-metadata", doc_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            final_meta["status"], STATUS_CHUNKED,
+            "0 chunks must NEVER be reported as a '{}' success — that's the masking \
+             that hid the live persistence bug",
+            STATUS_CHUNKED
+        );
+        assert_eq!(
+            final_meta["status"], "failed",
+            "0 chunks from the pipeline is a failure (nothing usable was produced)"
+        );
+        assert!(
+            result.is_err() || final_meta["status"] == "failed",
+            "the outcome must not read as success"
         );
     }
 
