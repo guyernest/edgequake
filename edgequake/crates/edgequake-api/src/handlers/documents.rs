@@ -4971,6 +4971,98 @@ pub async fn resume_document(
     }
 }
 
+// ============================================================================
+// Phase 165.1-12 (EXT-15): GET /workspaces/{workspace_id}/documents/{document_id}/chunks
+// ============================================================================
+//
+// Closes the keystone review gap: the agent-driven orchestrator loop (plan 05) and
+// `extract_entities` (plan 03) need chunk TEXT, but no tool provided it before this —
+// `list_documents` only proves `chunk_count`, never the text. This endpoint reads the SAME
+// persisted chunk records the chunk+embed pipeline already wrote
+// (`processor.rs:1319-1332` — `{document_id}-chunk-{index}` -> `{"content", "document_id",
+// "index"}`) and paginates them. It NEVER re-chunks the raw document.
+
+/// Server-side page-size defaults/caps (T-165.1-12-02 — DoS mitigation: chunk text is large,
+/// so the agent loops pages rather than pulling an entire document in one response).
+const DEFAULT_CHUNK_PAGE_LIMIT: i64 = 10;
+const MAX_CHUNK_PAGE_LIMIT: i64 = 20;
+
+/// Query parameters for `GET .../documents/{document_id}/chunks`.
+#[derive(Debug, serde::Deserialize)]
+pub struct GetDocumentChunksParams {
+    /// Zero-based chunk offset (default 0). Negative values are rejected (400).
+    pub offset: Option<i64>,
+    /// Page size (default 10, server-side capped at 20). Negative values are rejected (400).
+    pub limit: Option<i64>,
+}
+
+/// One chunk's text in a `get_document_chunks` page.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct DocumentChunkText {
+    /// The chunk's persisted order index (matches the chunker's `chunk_order_index`).
+    pub chunk_index: i64,
+    /// The chunk's persisted text — read verbatim from the chunk+embed pipeline's own storage,
+    /// never re-chunked here.
+    pub text: String,
+}
+
+/// Response for `GET .../documents/{document_id}/chunks`.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct GetDocumentChunksResponse {
+    pub document_id: String,
+    /// Total persisted chunk count for the document (independent of the requested page).
+    pub total_chunks: i64,
+    /// The offset actually applied.
+    pub offset: i64,
+    /// The limit actually applied, AFTER server-side clamping (T-165.1-12-02).
+    pub limit: i64,
+    /// The chunk texts in this page, ordered by `chunk_index` ascending.
+    pub chunks: Vec<DocumentChunkText>,
+}
+
+/// Retrieve paginated chunk TEXT for a document (Phase 165.1-12, EXT-15).
+///
+/// Workspace-scoped (T-165.1-12-01): the workspace must exist, and a document owned by a
+/// DIFFERENT workspace 404s exactly like [`get_document`]/[`resume_document`] (no existence
+/// leak). `offset`/`limit` bound the response (T-165.1-12-02): negative values 400; `limit`
+/// above [`MAX_CHUNK_PAGE_LIMIT`] is clamped, never rejected. An offset beyond the total chunk
+/// count returns an empty `chunks` array with the correct `total_chunks` — not an error. A
+/// document with zero persisted chunks (metadata exists, pipeline hasn't chunked yet, or the
+/// doc genuinely has none) also returns an empty array with `total_chunks: 0`. An unknown
+/// `document_id` (no metadata AND no chunk keys) 404s.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces/{workspace_id}/documents/{document_id}/chunks",
+    tag = "Documents",
+    params(
+        ("workspace_id" = Uuid, Path, description = "Workspace ID"),
+        ("document_id" = String, Path, description = "Document ID"),
+        ("offset" = Option<i64>, Query, description = "Zero-based chunk offset (default 0)"),
+        ("limit" = Option<i64>, Query, description = "Page size (default 10, max 20)")
+    ),
+    responses(
+        (status = 200, description = "Paginated chunk text", body = GetDocumentChunksResponse),
+        (status = 400, description = "Invalid offset/limit"),
+        (status = 404, description = "Workspace or document not found")
+    )
+)]
+pub async fn get_document_chunks(
+    State(state): State<AppState>,
+    axum::extract::Path((workspace_id, document_id)): axum::extract::Path<(Uuid, String)>,
+    Query(params): Query<GetDocumentChunksParams>,
+) -> ApiResult<Json<GetDocumentChunksResponse>> {
+    // RED (165.1-12 Task 1): intentionally unimplemented placeholder so the TDD test suite
+    // below fails first — GREEN commit replaces this with the real implementation.
+    let _ = (state, workspace_id, params);
+    Ok(Json(GetDocumentChunksResponse {
+        document_id,
+        total_chunks: 0,
+        offset: 0,
+        limit: 0,
+        chunks: Vec::new(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6168,5 +6260,240 @@ mod tests {
              extraction ran — reserved for the store_extractions write-back path)",
             STATUS_CHUNKED
         );
+    }
+
+    // =========================================================================
+    // Phase 165.1-12 (EXT-15) — get_document_chunks
+    // =========================================================================
+
+    async fn gdc_fixture_workspace(
+        state: &crate::state::AppState,
+        slug: &str,
+    ) -> edgequake_core::types::Workspace {
+        let tenant = state
+            .workspace_service
+            .create_tenant(edgequake_core::types::Tenant::new(
+                "Chunks Test Tenant",
+                format!("tenant-{slug}"),
+            ))
+            .await
+            .expect("create tenant");
+        state
+            .workspace_service
+            .create_workspace(
+                tenant.tenant_id,
+                edgequake_core::types::CreateWorkspaceRequest {
+                    name: "Chunks WS".to_string(),
+                    slug: Some(slug.to_string()),
+                    description: None,
+                    max_documents: None,
+                    llm_model: None,
+                    llm_provider: None,
+                    embedding_model: None,
+                    embedding_provider: None,
+                    embedding_dimension: None,
+                },
+            )
+            .await
+            .expect("create workspace")
+    }
+
+    async fn gdc_fixture_document(
+        state: &crate::state::AppState,
+        document_id: &str,
+        workspace_id: &str,
+    ) {
+        state
+            .kv_storage
+            .upsert(&[(
+                format!("{document_id}-metadata"),
+                serde_json::json!({
+                    "id": document_id,
+                    "workspace_id": workspace_id,
+                    "status": "chunked",
+                }),
+            )])
+            .await
+            .expect("kv upsert metadata");
+    }
+
+    async fn gdc_seed_chunks(state: &crate::state::AppState, document_id: &str, count: usize) {
+        let items: Vec<(String, serde_json::Value)> = (0..count)
+            .map(|i| {
+                (
+                    format!("{document_id}-chunk-{i}"),
+                    serde_json::json!({
+                        "content": format!("chunk text {i}"),
+                        "document_id": document_id,
+                        "index": i,
+                    }),
+                )
+            })
+            .collect();
+        state
+            .kv_storage
+            .upsert(&items)
+            .await
+            .expect("kv upsert chunks");
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_returns_page_one_with_correct_total_and_text() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-page1").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        gdc_seed_chunks(&state, "doc1", 15).await;
+
+        let response = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: None }),
+        )
+        .await
+        .expect("must succeed")
+        .0;
+
+        assert_eq!(response.total_chunks, 15);
+        assert_eq!(response.offset, 0);
+        assert_eq!(response.limit, DEFAULT_CHUNK_PAGE_LIMIT);
+        assert_eq!(response.chunks.len(), 10, "page 1 default limit is 10");
+        assert_eq!(response.chunks[0].chunk_index, 0);
+        assert_eq!(response.chunks[0].text, "chunk text 0");
+        assert_eq!(response.chunks[9].chunk_index, 9);
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_offset_beyond_total_returns_empty_not_error() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-offset").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        gdc_seed_chunks(&state, "doc1", 5).await;
+
+        let response = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: Some(100), limit: None }),
+        )
+        .await
+        .expect("offset beyond total must succeed, not error")
+        .0;
+
+        assert_eq!(response.total_chunks, 5, "total_chunks reflects the real count, not the page");
+        assert!(response.chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_limit_above_max_is_clamped() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-clamp").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        gdc_seed_chunks(&state, "doc1", 25).await;
+
+        let response = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: Some(1000) }),
+        )
+        .await
+        .expect("must succeed")
+        .0;
+
+        assert_eq!(response.limit, MAX_CHUNK_PAGE_LIMIT, "an over-large limit is clamped, not rejected");
+        assert_eq!(response.chunks.len(), MAX_CHUNK_PAGE_LIMIT as usize);
+        assert_eq!(response.total_chunks, 25);
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_unknown_document_is_404() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-404").await;
+
+        let err = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "does-not-exist".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: None }),
+        )
+        .await
+        .expect_err("must 404 on unknown document");
+        assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_zero_chunks_returns_empty_array_total_zero() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-zero").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        // No chunks seeded — the doc exists (metadata) but chunking hasn't produced any yet.
+
+        let response = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: None }),
+        )
+        .await
+        .expect("must succeed")
+        .0;
+
+        assert_eq!(response.total_chunks, 0);
+        assert!(response.chunks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_negative_offset_is_400() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-negoff").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        gdc_seed_chunks(&state, "doc1", 3).await;
+
+        let err = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: Some(-1), limit: None }),
+        )
+        .await
+        .expect_err("negative offset must be rejected");
+        assert!(matches!(err, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_negative_limit_is_400() {
+        let state = crate::state::AppState::test_state();
+        let ws = gdc_fixture_workspace(&state, "gdc-neglim").await;
+        let ws_id = ws.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc1", &ws_id).await;
+        gdc_seed_chunks(&state, "doc1", 3).await;
+
+        let err = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws.workspace_id, "doc1".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: Some(-1) }),
+        )
+        .await
+        .expect_err("negative limit must be rejected");
+        assert!(matches!(err, ApiError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn test_get_document_chunks_cross_workspace_is_404_no_leak() {
+        let state = crate::state::AppState::test_state();
+        let ws_a = gdc_fixture_workspace(&state, "gdc-wsa").await;
+        let ws_b = gdc_fixture_workspace(&state, "gdc-wsb").await;
+        let ws_a_id = ws_a.workspace_id.to_string();
+        gdc_fixture_document(&state, "doc-in-a", &ws_a_id).await;
+        gdc_seed_chunks(&state, "doc-in-a", 3).await;
+
+        let err = get_document_chunks(
+            State(state.clone()),
+            axum::extract::Path((ws_b.workspace_id, "doc-in-a".to_string())),
+            Query(GetDocumentChunksParams { offset: None, limit: None }),
+        )
+        .await
+        .expect_err("document owned by a different workspace must 404, not leak");
+        assert!(matches!(err, ApiError::NotFound(_)));
     }
 }
