@@ -5051,15 +5051,94 @@ pub async fn get_document_chunks(
     axum::extract::Path((workspace_id, document_id)): axum::extract::Path<(Uuid, String)>,
     Query(params): Query<GetDocumentChunksParams>,
 ) -> ApiResult<Json<GetDocumentChunksResponse>> {
-    // RED (165.1-12 Task 1): intentionally unimplemented placeholder so the TDD test suite
-    // below fails first — GREEN commit replaces this with the real implementation.
-    let _ = (state, workspace_id, params);
+    let offset = params.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(ApiError::BadRequest("offset must be >= 0".to_string()));
+    }
+    let requested_limit = params.limit.unwrap_or(DEFAULT_CHUNK_PAGE_LIMIT);
+    if requested_limit < 0 {
+        return Err(ApiError::BadRequest("limit must be >= 0".to_string()));
+    }
+    // T-165.1-12-02: clamp, never reject, an over-large limit.
+    let limit = requested_limit.min(MAX_CHUNK_PAGE_LIMIT);
+
+    // Verify the workspace exists (mirrors store_extractions.rs's workspace resolution).
+    let workspace = state
+        .workspace_service
+        .get_workspace(workspace_id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("Workspace {workspace_id} not found")))?;
+    let workspace_id_str = workspace.workspace_id.to_string();
+
+    // Verify the document exists — via metadata OR persisted chunk keys (mirrors
+    // get_document's dual existence check: a doc must have either metadata or chunks).
+    let metadata_key = format!("{document_id}-metadata");
+    let metadata = state.kv_storage.get_by_id(&metadata_key).await?;
+
+    let chunk_prefix = format!("{document_id}-chunk-");
+    let all_keys = state.kv_storage.keys().await?;
+    let mut chunk_keys: Vec<String> = all_keys
+        .into_iter()
+        .filter(|k| k.starts_with(&chunk_prefix))
+        .collect();
+
+    if metadata.is_none() && chunk_keys.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "Document {document_id} not found"
+        )));
+    }
+
+    // Workspace isolation — a document owned by a DIFFERENT workspace 404s (no existence leak,
+    // T-165.1-12-01), mirroring get_document's/resume_document's isolation check.
+    if let Some(ref meta) = metadata {
+        if let Some(doc_ws) = meta.get("workspace_id").and_then(|v| v.as_str()) {
+            if doc_ws != workspace_id_str && doc_ws != "default" {
+                return Err(ApiError::NotFound(format!(
+                    "Document {document_id} not found"
+                )));
+            }
+        }
+    }
+
+    // Stable numeric sort by the persisted chunk index suffix (the pipeline always writes
+    // chunk ids as "{document_id}-chunk-{index}" — chunker.rs:1171,1206).
+    chunk_keys.sort_by_key(|k| {
+        k.strip_prefix(&chunk_prefix)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(i64::MAX)
+    });
+
+    let total_chunks = chunk_keys.len() as i64;
+
+    let page_keys: Vec<String> = chunk_keys
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+
+    let mut chunks = Vec::with_capacity(page_keys.len());
+    if !page_keys.is_empty() {
+        // Read directly from the SAME storage the chunk+embed pipeline wrote — never re-chunk
+        // the raw document.
+        let records = state.kv_storage.get_by_ids(&page_keys).await?;
+        for record in records {
+            let text = record
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let chunk_index = record.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+            chunks.push(DocumentChunkText { chunk_index, text });
+        }
+    }
+
     Ok(Json(GetDocumentChunksResponse {
         document_id,
-        total_chunks: 0,
-        offset: 0,
-        limit: 0,
-        chunks: Vec::new(),
+        total_chunks,
+        offset,
+        limit,
+        chunks,
     }))
 }
 

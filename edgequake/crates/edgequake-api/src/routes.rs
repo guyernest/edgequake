@@ -299,6 +299,13 @@ fn api_v1_routes() -> Router<AppState> {
             "/workspaces/{workspace_id}/documents/{document_id}/extractions",
             post(handlers::store_extractions),
         )
+        // Phase 165.1-12 (EXT-15): bounded, paginated chunk-TEXT retrieval — closes the
+        // keystone review gap (the orchestrator loop + extract_entities need chunk text;
+        // list_documents only proves chunk_count).
+        .route(
+            "/workspaces/{workspace_id}/documents/{document_id}/chunks",
+            get(handlers::get_document_chunks),
+        )
         // Documents
         .route("/documents", post(handlers::upload_document))
         .route("/documents", get(handlers::list_documents))
