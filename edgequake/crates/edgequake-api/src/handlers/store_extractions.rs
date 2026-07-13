@@ -377,6 +377,28 @@ pub(crate) async fn store_extractions_core(
 }
 
 // ============================================================================
+// Rehydration (extraction-payload event log → graph materialized view)
+// ============================================================================
+
+/// Replay every logged extraction payload for `workspace` back into graph storage.
+///
+/// Lists `extractions/{tenant_id}/{workspace_id}/` in the raw-docs bucket, loads each
+/// per-document payload object, and re-materializes graph nodes/edges through the same
+/// write path as the live endpoint. Rehydration NEVER re-embeds — entity vectors already
+/// persist durably in S3 Vectors from the original `store_extractions` call.
+///
+/// Returns the number of logged documents replayed.
+pub(crate) async fn rehydrate_extractions(
+    state: &AppState,
+    workspace: &Workspace,
+) -> ApiResult<usize> {
+    let _ = (state, workspace);
+    Err(ApiError::Internal(
+        "rehydrate_extractions: not implemented".to_string(),
+    ))
+}
+
+// ============================================================================
 // Axum handler
 // ============================================================================
 
@@ -790,6 +812,176 @@ mod tests {
             Some("FOUNDED"),
             "latest write wins per (source,target) pair"
         );
+    }
+
+    #[tokio::test]
+    async fn test_store_extractions_persists_payload_event_log() {
+        // Phase 165.1: the extraction payload is the DURABLE EVENT LOG — one S3 object per
+        // document. Graph backends are rebuildable materialized views of this log.
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "eventlog-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        let tenant_id = workspace.tenant_id.to_string();
+        fixture_document(&state, "doc1", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc1",
+            sample_request("help"),
+        )
+        .await
+        .expect("store_extractions_core");
+
+        let key = format!("extractions/{tenant_id}/{ws_id}/help/doc1.json");
+        let bytes = state
+            .raw_docs
+            .get_object(&key)
+            .await
+            .expect("payload event-log object must exist after store_extractions");
+        let record: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("payload must be valid JSON");
+
+        assert_eq!(record.get("namespace").and_then(|v| v.as_str()), Some("help"));
+        assert_eq!(
+            record.get("document_id").and_then(|v| v.as_str()),
+            Some("doc1")
+        );
+        assert_eq!(
+            record.get("workspace_id").and_then(|v| v.as_str()),
+            Some(ws_id.as_str())
+        );
+        assert_eq!(
+            record.get("tenant_id").and_then(|v| v.as_str()),
+            Some(tenant_id.as_str())
+        );
+        assert!(
+            record.get("stored_at").and_then(|v| v.as_str()).is_some(),
+            "stored_at rfc3339 timestamp must be present"
+        );
+
+        let entities = record
+            .get("entities")
+            .and_then(|v| v.as_array())
+            .expect("entities array");
+        assert_eq!(entities.len(), 2);
+        let names: Vec<&str> = entities
+            .iter()
+            .filter_map(|e| e.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(names.contains(&"Alice Smith"));
+        assert!(names.contains(&"Acme Corp"));
+
+        let relations = record
+            .get("relations")
+            .and_then(|v| v.as_array())
+            .expect("relations array");
+        assert_eq!(relations.len(), 1);
+        assert_eq!(
+            relations[0].get("type").and_then(|v| v.as_str()),
+            Some("WORKS_AT")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rehydrate_extractions_rebuilds_graph_without_reembedding() {
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "rehydrate-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document(&state, "doc1", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc1",
+            sample_request("help"),
+        )
+        .await
+        .expect("store_extractions_core");
+        let embed_calls_after_store = provider.call_count();
+
+        // Simulate a Lambda container recycle: a FRESH (empty) in-memory graph backend
+        // sharing the same raw_docs event log + kv handles (live incident 2026-07-13:
+        // entity_count 38 → 0 after container recycle).
+        let mut recycled = state.clone();
+        recycled.graph_storage = Arc::new(
+            edgequake_storage::adapters::memory::MemoryGraphStorage::new("test"),
+        );
+        assert_eq!(
+            recycled
+                .graph_storage
+                .get_all_nodes()
+                .await
+                .expect("get_all_nodes")
+                .len(),
+            0,
+            "recycled graph starts empty"
+        );
+
+        let replayed = rehydrate_extractions(&recycled, &workspace)
+            .await
+            .expect("rehydrate_extractions");
+        assert_eq!(replayed, 1, "one logged document replayed");
+
+        let alice_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Alice Smith"));
+        let acme_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Acme Corp"));
+
+        let node = recycled
+            .graph_storage
+            .get_node(&alice_id)
+            .await
+            .expect("get_node")
+            .expect("alice node rehydrated with same scoped id");
+        assert_eq!(
+            node.properties.get("entity_type").and_then(|v| v.as_str()),
+            Some("PERSON")
+        );
+        assert_eq!(
+            node.properties.get("type").and_then(|v| v.as_str()),
+            Some("PERSON")
+        );
+
+        let edge = recycled
+            .graph_storage
+            .get_edge(&alice_id, &acme_id)
+            .await
+            .expect("get_edge")
+            .expect("edge rehydrated");
+        assert_eq!(
+            edge.properties.get("relation_type").and_then(|v| v.as_str()),
+            Some("WORKS_AT")
+        );
+
+        assert_eq!(
+            recycled
+                .graph_storage
+                .get_all_nodes()
+                .await
+                .expect("get_all_nodes")
+                .len(),
+            2
+        );
+
+        assert_eq!(
+            provider.call_count(),
+            embed_calls_after_store,
+            "rehydration must NOT re-embed — entity vectors already persist in S3 Vectors"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rehydrate_extractions_zero_logged_objects_is_noop() {
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "empty-rehydrate-ws").await;
+
+        let replayed = rehydrate_extractions(&state, &workspace)
+            .await
+            .expect("rehydrate on empty event log must be Ok");
+        assert_eq!(replayed, 0, "zero logged objects is a no-op Ok(0)");
     }
 
     #[tokio::test]
