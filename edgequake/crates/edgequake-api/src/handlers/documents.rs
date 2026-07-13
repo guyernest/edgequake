@@ -5028,8 +5028,9 @@ pub struct GetDocumentChunksResponse {
 /// above [`MAX_CHUNK_PAGE_LIMIT`] is clamped, never rejected. An offset beyond the total chunk
 /// count returns an empty `chunks` array with the correct `total_chunks` — not an error. A
 /// document with zero persisted chunks (metadata exists, pipeline hasn't chunked yet, or the
-/// doc genuinely has none) also returns an empty array with `total_chunks: 0`. An unknown
-/// `document_id` (no metadata AND no chunk keys) 404s.
+/// doc genuinely has none) also returns an empty array with `total_chunks: 0`. A `document_id`
+/// with no metadata 404s (metadata is the only record carrying `workspace_id`; chunk keys are
+/// global, so serving them without metadata would leak another workspace's text).
 #[utoipa::path(
     get,
     path = "/api/v1/workspaces/{workspace_id}/documents/{document_id}/chunks",
@@ -5083,21 +5084,24 @@ pub async fn get_document_chunks(
         .filter(|k| k.starts_with(&chunk_prefix))
         .collect();
 
-    if metadata.is_none() && chunk_keys.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "Document {document_id} not found"
-        )));
-    }
+    // Metadata is REQUIRED to verify workspace ownership (T-165.1-12-01). Chunk keys are
+    // GLOBAL (`{document_id}-chunk-{index}`, not workspace-scoped), so returning chunk text on
+    // the strength of chunk keys alone — while metadata (the only record carrying `workspace_id`)
+    // is absent — would leak another workspace's chunk text across the tenant boundary. A
+    // document always has metadata (written at upload, before any chunk is produced), so an
+    // absent-metadata document is either genuinely unknown or in an unverifiable state: 404
+    // either way, mirroring store_extractions.rs's `.ok_or_else(NotFound)` metadata requirement.
+    let meta = metadata.ok_or_else(|| {
+        ApiError::NotFound(format!("Document {document_id} not found"))
+    })?;
 
     // Workspace isolation — a document owned by a DIFFERENT workspace 404s (no existence leak,
     // T-165.1-12-01), mirroring get_document's/resume_document's isolation check.
-    if let Some(ref meta) = metadata {
-        if let Some(doc_ws) = meta.get("workspace_id").and_then(|v| v.as_str()) {
-            if doc_ws != workspace_id_str && doc_ws != "default" {
-                return Err(ApiError::NotFound(format!(
-                    "Document {document_id} not found"
-                )));
-            }
+    if let Some(doc_ws) = meta.get("workspace_id").and_then(|v| v.as_str()) {
+        if doc_ws != workspace_id_str && doc_ws != "default" {
+            return Err(ApiError::NotFound(format!(
+                "Document {document_id} not found"
+            )));
         }
     }
 
