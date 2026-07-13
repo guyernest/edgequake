@@ -328,7 +328,7 @@ pub fn resume_decision(current_status: &str) -> ResumeAction {
 /// - `ApiError::BadRequest` - Invalid workspace ID format
 /// - `ApiError::NotFound` - Workspace does not exist
 /// - `ApiError::Internal` - Failed to create workspace storage
-async fn get_workspace_vector_storage_strict(
+pub(crate) async fn get_workspace_vector_storage_strict(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<Arc<dyn VectorStorage>, ApiError> {

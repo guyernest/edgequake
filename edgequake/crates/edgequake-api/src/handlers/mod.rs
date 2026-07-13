@@ -18,6 +18,7 @@
 //! | `ollama` | Ollama emulation API | `/api/*` |
 //! | `query` | RAG query execution | `/api/v1/query/*` |
 //! | `relationships` | Knowledge graph relationships | `/api/v1/graph/relationships/*` |
+//! | `store_extractions` | Idempotent extraction write-back (D-06) | `/api/v1/workspaces/{workspace_id}/documents/{document_id}/extractions` |
 //! | `tasks` | Async task management | `/api/v1/tasks/*` |
 //! | `websocket` | Real-time pipeline updates | `/ws/pipeline/*` |
 //! | `workspaces` | Multi-tenant workspaces | `/api/v1/workspaces/*` |
@@ -93,6 +94,7 @@ pub mod resolve;
 pub mod resolve_types;
 pub mod schema;
 pub mod settings;
+pub mod store_extractions;
 pub mod tasks;
 pub mod tasks_types;
 pub mod text_score;
@@ -130,6 +132,7 @@ pub use relationships::*;
 pub use resolve::*;
 pub use schema::*;
 pub use settings::*;
+pub use store_extractions::*;
 pub use tasks::*;
 pub use text_score::*;
 pub use websocket::*;

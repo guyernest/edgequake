@@ -292,6 +292,13 @@ fn api_v1_routes() -> Router<AppState> {
             "/workspaces/{workspace_id}/resume-all",
             post(handlers::resume_all_documents),
         )
+        // Phase 165.1-04 (D-06): idempotent per-document write-back — persist
+        // agent-extracted entities/relationships to graph + vectors, then mark the
+        // document `completed` (the ONLY writer of that status post-165.1-01).
+        .route(
+            "/workspaces/{workspace_id}/documents/{document_id}/extractions",
+            post(handlers::store_extractions),
+        )
         // Documents
         .route("/documents", post(handlers::upload_document))
         .route("/documents", get(handlers::list_documents))
