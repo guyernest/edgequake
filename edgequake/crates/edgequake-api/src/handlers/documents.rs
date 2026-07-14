@@ -1524,16 +1524,7 @@ pub async fn list_documents(
             page_size: 100,
             total_pages: 0,
             has_more: false,
-            status_counts: StatusCounts {
-                pending: 0,
-                processing: 0,
-                completed: 0,
-                partial_failure: 0,
-                failed: 0,
-                cancelled: 0,
-                uploaded: 0,
-                awaiting_schema: 0,
-            },
+            status_counts: StatusCounts::default(),
         }));
     }
 
@@ -1852,43 +1843,11 @@ pub async fn list_documents(
             .cmp(a.created_at.as_deref().unwrap_or(""))
     });
 
-    // Calculate status counts for all documents
-    let status_counts = StatusCounts {
-        pending: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("pending"))
-            .count(),
-        processing: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("processing"))
-            .count(),
-        completed: documents
-            .iter()
-            .filter(|d| {
-                d.status.is_none()
-                    || d.status.as_deref() == Some("completed")
-                    || d.status.as_deref() == Some("indexed")
-            })
-            .count(),
-        // FIX-5: Track partial_failure status
-        partial_failure: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("partial_failure"))
-            .count(),
-        failed: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("failed"))
-            .count(),
-        cancelled: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("cancelled"))
-            .count(),
-        uploaded: 0, // S3-listed raw docs not included in the legacy KV-based list (D-01/D-07)
-        awaiting_schema: documents
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("awaiting_schema"))
-            .count(),
-    };
+    // Calculate status counts for all documents. StatusCounts::tally puts every
+    // status in exactly one bucket (unknowns land in `other`), so the bucket sum
+    // always equals `total` — the 165.1 bug dropped `chunked`/`extracting` docs
+    // entirely, making a 34-doc workspace report a status sum of 2.
+    let status_counts = StatusCounts::tally(documents.iter().map(|d| d.status.as_deref()));
 
     let total = documents.len();
     let page_size = 20usize;
@@ -3521,43 +3480,10 @@ pub async fn get_track_status(
         }
     }
 
-    // Calculate status summary (handle empty track gracefully - documents may still be processing)
-    let status_summary = StatusCounts {
-        pending: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("pending"))
-            .count(),
-        processing: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("processing"))
-            .count(),
-        completed: track_docs
-            .iter()
-            .filter(|d| {
-                d.status.is_none()
-                    || d.status.as_deref() == Some("completed")
-                    || d.status.as_deref() == Some("indexed")
-            })
-            .count(),
-        // FIX-5: Track partial_failure status
-        partial_failure: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("partial_failure"))
-            .count(),
-        failed: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("failed"))
-            .count(),
-        cancelled: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("cancelled"))
-            .count(),
-        uploaded: 0, // S3-listed raw docs not in the KV track path (D-01/D-07)
-        awaiting_schema: track_docs
-            .iter()
-            .filter(|d| d.status.as_deref() == Some("awaiting_schema"))
-            .count(),
-    };
+    // Calculate status summary (handle empty track gracefully - documents may still be
+    // processing). StatusCounts::tally covers every status — including `chunked` and
+    // `extracting`, which the old hand-rolled filter set silently dropped (165.1 bug).
+    let status_summary = StatusCounts::tally(track_docs.iter().map(|d| d.status.as_deref()));
 
     // Find earliest created_at
     created_times.sort();
@@ -5397,6 +5323,60 @@ mod tests {
         assert!(json.contains("My Document"));
     }
 
+    /// Regression (165.1 / live dev 2026-07-13): a workspace with 32 `chunked` +
+    /// 2 `completed` docs returned status_counts summing to 2 — the 32 chunked
+    /// docs were invisible, misleading orchestrators that derive their worklist
+    /// from status_counts. This fixture drives the exact expression used by
+    /// `list_documents` to build `status_counts`.
+    #[test]
+    fn test_list_documents_status_counts_cover_chunked() {
+        fn doc(id: usize, status: &str) -> DocumentSummary {
+            DocumentSummary {
+                id: format!("doc-{}", id),
+                title: None,
+                file_name: None,
+                content_summary: None,
+                content_length: None,
+                chunk_count: 1,
+                entity_count: None,
+                reason: None,
+                status: Some(status.to_string()),
+                error_message: None,
+                track_id: None,
+                created_at: None,
+                updated_at: None,
+                cost_usd: None,
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+                llm_model: None,
+                embedding_model: None,
+                source_type: None,
+                current_stage: None,
+                stage_progress: None,
+                stage_message: None,
+                pdf_id: None,
+            }
+        }
+
+        // Live bug shape: 32 chunked + 2 completed = 34 docs total.
+        let documents: Vec<DocumentSummary> = (0..32)
+            .map(|i| doc(i, STATUS_CHUNKED))
+            .chain((32..34).map(|i| doc(i, "completed")))
+            .collect();
+
+        // Exact construction used by the list_documents handler.
+        let counts = StatusCounts::tally(documents.iter().map(|d| d.status.as_deref()));
+
+        assert_eq!(counts.chunked, 32);
+        assert_eq!(counts.completed, 2);
+        assert_eq!(
+            counts.sum(),
+            documents.len(),
+            "sum of all status buckets must equal total document count"
+        );
+    }
+
     #[test]
     fn test_list_documents_response_serialization() {
         let response = ListDocumentsResponse {
@@ -5433,14 +5413,8 @@ mod tests {
             total_pages: 1,
             has_more: false,
             status_counts: StatusCounts {
-                pending: 0,
-                processing: 0,
                 completed: 1,
-                partial_failure: 0,
-                failed: 0,
-                cancelled: 0,
-                uploaded: 0,
-                awaiting_schema: 0,
+                ..StatusCounts::default()
             },
         };
 
@@ -5545,14 +5519,8 @@ mod tests {
             }],
             total_count: 1,
             status_summary: StatusCounts {
-                pending: 0,
-                processing: 0,
                 completed: 1,
-                partial_failure: 0,
-                failed: 0,
-                cancelled: 0,
-                uploaded: 0,
-                awaiting_schema: 0,
+                ..StatusCounts::default()
             },
             is_complete: true,
             latest_message: Some("All documents processed successfully".to_string()),

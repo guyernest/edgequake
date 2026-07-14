@@ -177,13 +177,9 @@ fn status_counts_default_has_uploaded_field() {
 fn status_counts_serialize_includes_uploaded() {
     let counts = StatusCounts {
         pending: 1,
-        processing: 0,
         completed: 5,
-        partial_failure: 0,
-        failed: 0,
-        cancelled: 0,
         uploaded: 3,
-        awaiting_schema: 0,
+        ..StatusCounts::default()
     };
     let json = serde_json::to_string(&counts).expect("serialize");
     assert!(json.contains("\"uploaded\":3"), "Serialized JSON must include uploaded field");

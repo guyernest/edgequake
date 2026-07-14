@@ -211,6 +211,11 @@ pub struct ListDocumentsRequest {
 /// - `cancelled`: Processing was cancelled by user
 /// - `uploaded`: Uploaded to S3 raw-docs store; queued for future processing (D-07)
 /// - `awaiting_schema`: Parked at schema gate — workspace schema not yet approved (Phase 33)
+/// - `chunked`: Deterministic pipeline terminal status — chunk+embed done, extraction NOT run
+///   (165.1 two-tier design; only `store_extractions` writes `completed`)
+/// - `extracting`: LLM entity extraction in progress
+/// - `other`: Catch-all for transitional/unknown statuses (e.g. `deleting`, future statuses)
+///   so the sum of all buckets always equals the document total
 #[derive(Debug, Clone, Serialize, Default, ToSchema)]
 pub struct StatusCounts {
     /// Number of pending documents.
@@ -233,6 +238,69 @@ pub struct StatusCounts {
     /// Phase 33 — INGEST-SCHEMA-GATE.
     #[serde(default)]
     pub awaiting_schema: usize,
+    /// Number of documents at the deterministic pipeline's terminal success status
+    /// (`chunked` — chunk+embed done, extraction not yet run). 165.1 two-tier design:
+    /// only `store_extractions` promotes a document to `completed`.
+    #[serde(default)]
+    pub chunked: usize,
+    /// Number of documents currently in LLM entity extraction (`extracting`).
+    #[serde(default)]
+    pub extracting: usize,
+    /// Number of documents in any status not covered by a named bucket
+    /// (e.g. `deleting`, or a future status). Guarantees the bucket sum
+    /// always equals the document total — no status is silently dropped.
+    #[serde(default)]
+    pub other: usize,
+}
+
+impl StatusCounts {
+    /// Tally document statuses into buckets — the single construction site for
+    /// `status_counts` (list_documents and friends).
+    ///
+    /// Every status lands in exactly one bucket, so `sum() == total` always holds:
+    /// - `None` / `"completed"` / `"indexed"` → `completed` (legacy aliases preserved)
+    /// - in-flight pipeline micro-stages (`chunking`, `embedding`, `indexing`,
+    ///   `re_ingesting`) fold into `processing`
+    /// - anything unrecognized → `other` (never silently dropped)
+    ///
+    /// Regression guard for the 165.1 bug where `chunked` and `extracting` docs
+    /// were invisible in `status_counts` (bucket sum 2 for a 34-doc workspace).
+    pub fn tally<'a>(statuses: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+        let mut counts = Self::default();
+        for status in statuses {
+            match status {
+                None | Some("completed") | Some("indexed") => counts.completed += 1,
+                Some("pending") => counts.pending += 1,
+                Some("processing") | Some("chunking") | Some("embedding") | Some("indexing")
+                | Some("re_ingesting") => counts.processing += 1,
+                Some("chunked") => counts.chunked += 1,
+                Some("extracting") => counts.extracting += 1,
+                Some("partial_failure") => counts.partial_failure += 1,
+                Some("failed") => counts.failed += 1,
+                Some("cancelled") => counts.cancelled += 1,
+                Some("uploaded") => counts.uploaded += 1,
+                Some("awaiting_schema") => counts.awaiting_schema += 1,
+                Some(_) => counts.other += 1,
+            }
+        }
+        counts
+    }
+
+    /// Sum of all buckets. Invariant: equals the number of statuses passed to
+    /// [`StatusCounts::tally`].
+    pub fn sum(&self) -> usize {
+        self.pending
+            + self.processing
+            + self.completed
+            + self.partial_failure
+            + self.failed
+            + self.cancelled
+            + self.uploaded
+            + self.awaiting_schema
+            + self.chunked
+            + self.extracting
+            + self.other
+    }
 }
 
 // ============================================================================
@@ -1089,6 +1157,90 @@ pub struct UpdateDocumentResponse {
 mod tests {
     use super::*;
 
+    /// 165.1 status_counts bug: `chunked` (the deterministic pipeline's terminal
+    /// success status) and `extracting` were silently dropped from status_counts,
+    /// so a workspace with 32 chunked + 2 completed docs reported a bucket sum of 2.
+    /// Every DocumentSummary status must land in exactly one bucket (sum == total).
+    #[test]
+    fn test_status_counts_tally_includes_chunked_and_extracting() {
+        let statuses: Vec<Option<&str>> = std::iter::repeat(Some("chunked"))
+            .take(32)
+            .chain(std::iter::repeat(Some("completed")).take(2))
+            .chain([Some("extracting"), Some("awaiting_schema"), None].into_iter())
+            .collect();
+        let total = statuses.len();
+
+        let counts = StatusCounts::tally(statuses);
+
+        assert_eq!(counts.chunked, 32, "chunked docs must be counted");
+        assert_eq!(counts.completed, 3, "completed + None-status docs");
+        assert_eq!(counts.extracting, 1, "extracting docs must be counted");
+        assert_eq!(counts.awaiting_schema, 1);
+        assert_eq!(counts.sum(), total, "every doc must land in exactly one bucket");
+    }
+
+    /// Unknown / transitional statuses must never be silently dropped:
+    /// in-flight pipeline stages fold into `processing`; anything else
+    /// (e.g. "deleting", future statuses) lands in `other` so the bucket
+    /// sum always equals the document total.
+    #[test]
+    fn test_status_counts_tally_never_drops_a_status() {
+        let statuses: Vec<Option<&str>> = vec![
+            Some("pending"),
+            Some("processing"),
+            Some("chunking"),
+            Some("embedding"),
+            Some("indexing"),
+            Some("re_ingesting"),
+            Some("indexed"),
+            Some("partial_failure"),
+            Some("failed"),
+            Some("cancelled"),
+            Some("uploaded"),
+            Some("deleting"),
+            Some("some_future_status"),
+        ];
+        let total = statuses.len();
+
+        let counts = StatusCounts::tally(statuses);
+
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.processing, 5, "in-flight stages fold into processing");
+        assert_eq!(counts.completed, 1, "indexed is a completed alias");
+        assert_eq!(counts.partial_failure, 1);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.cancelled, 1);
+        assert_eq!(counts.uploaded, 1);
+        assert_eq!(counts.other, 2, "deleting + unknown statuses land in other");
+        assert_eq!(counts.sum(), total);
+    }
+
+    /// Contract: every bucket key is always present in the JSON, even when zero.
+    #[test]
+    fn test_status_counts_zero_buckets_always_serialized() {
+        let json = serde_json::to_string(&StatusCounts::default()).unwrap();
+        for key in [
+            "pending",
+            "processing",
+            "completed",
+            "partial_failure",
+            "failed",
+            "cancelled",
+            "uploaded",
+            "awaiting_schema",
+            "chunked",
+            "extracting",
+            "other",
+        ] {
+            assert!(
+                json.contains(&format!("\"{}\":0", key)),
+                "missing always-present bucket key {} in {}",
+                key,
+                json
+            );
+        }
+    }
+
     #[test]
     fn test_upload_request_validation() {
         let request = UploadDocumentRequest {
@@ -1245,14 +1397,8 @@ mod tests {
             total_pages: 1,
             has_more: false,
             status_counts: StatusCounts {
-                pending: 0,
-                processing: 0,
                 completed: 1,
-                partial_failure: 0,
-                failed: 0,
-                cancelled: 0,
-                uploaded: 0,
-                awaiting_schema: 0,
+                ..StatusCounts::default()
             },
         };
 
@@ -1357,14 +1503,8 @@ mod tests {
             }],
             total_count: 1,
             status_summary: StatusCounts {
-                pending: 0,
-                processing: 0,
                 completed: 1,
-                partial_failure: 0,
-                failed: 0,
-                cancelled: 0,
-                uploaded: 0,
-                awaiting_schema: 0,
+                ..StatusCounts::default()
             },
             is_complete: true,
             latest_message: Some("All documents processed successfully".to_string()),
