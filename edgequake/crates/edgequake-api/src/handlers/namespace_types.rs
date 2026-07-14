@@ -44,6 +44,14 @@ pub struct NamespaceDetailResponse {
     pub created_at: i64,
     /// Optional creator identifier.
     pub created_by: Option<String>,
+    /// UUID of the workspace paired with this namespace
+    /// (Phase 23 invariant: `workspace.slug == namespace slug`).
+    ///
+    /// Additive (2026-07-14): agent tool kits only see slugs from
+    /// list/describe, while the workspace-scoped maintenance endpoints
+    /// (rebuild/export/stats) key on the workspace UUID — this field closes
+    /// that loop. `None` when no workspace with this slug exists.
+    pub workspace_id: Option<uuid::Uuid>,
 }
 
 /// Response wrapping pipeline configuration.

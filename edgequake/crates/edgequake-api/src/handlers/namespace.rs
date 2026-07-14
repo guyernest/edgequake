@@ -185,11 +185,20 @@ pub async fn describe_namespace(
         .map_err(map_registry_error)?
         .ok_or_else(|| ApiError::NotFound(format!("Namespace not found: {}", slug)))?;
 
+    // Expose the paired workspace UUID (workspace.slug == namespace slug —
+    // Phase 23 invariant) so agent tool kits can address the UUID-keyed
+    // workspace maintenance endpoints (2026-07-14 finalize-phase bug).
+    // Additive: unresolved pairing is None, never an error.
+    let workspace_id = crate::handlers::schema::find_workspace_by_slug(&state, slug.as_str())
+        .await
+        .map(|ws| ws.workspace_id);
+
     Ok(Json(NamespaceDetailResponse {
         slug: record.slug.as_str().to_string(),
         description: record.description,
         created_at: record.created_at,
         created_by: record.created_by,
+        workspace_id,
     }))
 }
 

@@ -1231,6 +1231,69 @@ pub async fn delete_workspace(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Resolve a workspace path parameter that may be a UUID **or** a slug.
+///
+/// The workspace-scoped maintenance endpoints (`stats`, `rebuild-embeddings`,
+/// `rebuild-knowledge-graph`, `export-snapshot`) historically accepted ONLY the
+/// workspace UUID, while the agent-facing tool surface (list/describe) exposes
+/// slugs — so autonomous campaigns could never address them (hit live twice,
+/// 2026-07-14). This helper applies the canonical lookups used by the rest of
+/// the API surface:
+///
+/// - **UUID** path value → [`get_workspace`] — the exact previous behavior
+///   (no new tenant gate; the UUID path predates this helper).
+/// - **Slug** path value → [`get_workspace_by_slug`] — the same canonical
+///   slug lookup used by `get_workspace_by_slug`/`seed_default_workspace` —
+///   STRICTLY scoped to the tenant from the auth context (`X-Tenant-ID`
+///   header via [`TenantContext`]). A slug never resolves across tenants:
+///   - tenant context present → lookup scoped to that tenant; a foreign
+///     tenant's slug is masked as 404 (T-29.2-02 no-existence-leak convention);
+///   - tenant context absent or not a UUID → fail CLOSED with 404 (this
+///     codebase has known fail-open isolation seams — this resolver must not
+///     add another). Callers without a tenant context must use the workspace
+///     UUID (exposed via `describe_namespace.workspace_id`).
+///
+/// [`get_workspace`]: edgequake_core::WorkspaceService::get_workspace
+/// [`get_workspace_by_slug`]: edgequake_core::WorkspaceService::get_workspace_by_slug
+pub(crate) async fn resolve_workspace_ref(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    workspace_ref: &str,
+) -> Result<Workspace, ApiError> {
+    // UUID → current behavior (direct PK lookup, no tenant gate).
+    if let Ok(workspace_id) = Uuid::parse_str(workspace_ref) {
+        return state
+            .workspace_service
+            .get_workspace(workspace_id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .ok_or_else(|| ApiError::NotFound(format!("Workspace {} not found", workspace_ref)));
+    }
+
+    // Slug → tenant-scoped resolution ONLY.
+    let Some(tenant_id) = tenant_ctx.tenant_id_uuid() else {
+        // No usable tenant in the auth context: fail closed. Masked as 404 so a
+        // missing header is indistinguishable from a missing workspace.
+        tracing::warn!(
+            workspace_ref = %workspace_ref,
+            tenant_ctx = ?tenant_ctx.tenant_id,
+            "Slug workspace reference without a tenant UUID in auth context — failing closed (use the workspace UUID)"
+        );
+        return Err(ApiError::NotFound(format!(
+            "Workspace '{}' not found (slug resolution requires a tenant context; \
+             pass the workspace UUID or the X-Tenant-ID header)",
+            workspace_ref
+        )));
+    };
+
+    state
+        .workspace_service
+        .get_workspace_by_slug(tenant_id, workspace_ref)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("Workspace '{}' not found", workspace_ref)))
+}
+
 /// Get workspace statistics.
 ///
 /// GET /api/v1/workspaces/{workspace_id}/stats
@@ -1238,7 +1301,7 @@ pub async fn delete_workspace(
     get,
     path = "/api/v1/workspaces/{workspace_id}/stats",
     params(
-        ("workspace_id" = Uuid, Path, description = "Workspace ID")
+        ("workspace_id" = String, Path, description = "Workspace UUID or slug")
     ),
     responses(
         (status = 200, description = "Workspace statistics", body = WorkspaceStatsResponse),
@@ -1248,8 +1311,14 @@ pub async fn delete_workspace(
 )]
 pub async fn get_workspace_stats(
     State(state): State<AppState>,
-    Path(workspace_id): Path<Uuid>,
+    tenant_ctx: TenantContext,
+    Path(workspace_ref): Path<String>,
 ) -> Result<Json<WorkspaceStatsResponse>, ApiError> {
+    // Slug-or-UUID resolution (2026-07-14 finalize-phase bug). For the UUID
+    // path this adds one PK lookup ahead of the stats cache — negligible next
+    // to the 1-200ms storage tiers below.
+    let workspace = resolve_workspace_ref(&state, &tenant_ctx, &workspace_ref).await?;
+    let workspace_id = workspace.workspace_id;
     // HYBRID APPROACH WITH CACHING: 4-tier performance optimization
     // See: logs/2026-01-26-18-00-storage-architecture-analysis.md
     //
@@ -1661,7 +1730,7 @@ pub async fn trigger_metrics_snapshot(
     path = "/api/v1/workspaces/{workspace_id}/rebuild-embeddings",
     request_body = RebuildEmbeddingsRequest,
     params(
-        ("workspace_id" = Uuid, Path, description = "Workspace ID")
+        ("workspace_id" = String, Path, description = "Workspace UUID or slug")
     ),
     responses(
         (status = 200, description = "Rebuild started", body = RebuildEmbeddingsResponse),
@@ -1672,18 +1741,15 @@ pub async fn trigger_metrics_snapshot(
 )]
 pub async fn rebuild_embeddings(
     State(state): State<AppState>,
-    Path(workspace_id): Path<Uuid>,
+    tenant_ctx: TenantContext,
+    Path(workspace_ref): Path<String>,
     Json(request): Json<RebuildEmbeddingsRequest>,
 ) -> Result<Json<RebuildEmbeddingsResponse>, ApiError> {
     use tracing::info;
 
-    // 1. Get the workspace
-    let workspace = state
-        .workspace_service
-        .get_workspace(workspace_id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .ok_or_else(|| ApiError::NotFound(format!("Workspace {} not found", workspace_id)))?;
+    // 1. Resolve the workspace (UUID or slug — 2026-07-14 finalize-phase bug)
+    let workspace = resolve_workspace_ref(&state, &tenant_ctx, &workspace_ref).await?;
+    let workspace_id = workspace.workspace_id;
 
     // 2. Get workspace stats to count documents
     let stats = state
@@ -2051,7 +2117,7 @@ pub async fn rebuild_embeddings(
     path = "/api/v1/workspaces/{workspace_id}/rebuild-knowledge-graph",
     request_body = RebuildKnowledgeGraphRequest,
     params(
-        ("workspace_id" = Uuid, Path, description = "Workspace ID")
+        ("workspace_id" = String, Path, description = "Workspace UUID or slug")
     ),
     responses(
         (status = 200, description = "Knowledge graph rebuild started", body = RebuildKnowledgeGraphResponse),
@@ -2062,19 +2128,16 @@ pub async fn rebuild_embeddings(
 )]
 pub async fn rebuild_knowledge_graph(
     State(state): State<AppState>,
-    Path(workspace_id): Path<Uuid>,
+    tenant_ctx: TenantContext,
+    Path(workspace_ref): Path<String>,
     Json(request): Json<RebuildKnowledgeGraphRequest>,
 ) -> Result<Json<RebuildKnowledgeGraphResponse>, ApiError> {
     use chrono::Utc;
     use tracing::info;
 
-    // 1. Get the workspace
-    let workspace = state
-        .workspace_service
-        .get_workspace(workspace_id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .ok_or_else(|| ApiError::NotFound(format!("Workspace {} not found", workspace_id)))?;
+    // 1. Resolve the workspace (UUID or slug — 2026-07-14 finalize-phase bug)
+    let workspace = resolve_workspace_ref(&state, &tenant_ctx, &workspace_ref).await?;
+    let workspace_id = workspace.workspace_id;
 
     // 2. Get workspace stats
     let stats = state
@@ -2395,7 +2458,7 @@ pub async fn rebuild_knowledge_graph(
     post,
     path = "/api/v1/workspaces/{workspace_id}/export-snapshot",
     params(
-        ("workspace_id" = Uuid, Path, description = "Workspace ID")
+        ("workspace_id" = String, Path, description = "Workspace UUID or slug")
     ),
     responses(
         (status = 200, description = "Snapshot exported; returns the manifest JSON"),
@@ -2407,18 +2470,15 @@ pub async fn rebuild_knowledge_graph(
 )]
 pub async fn export_workspace_snapshot(
     State(state): State<AppState>,
-    Path(workspace_id): Path<Uuid>,
+    tenant_ctx: TenantContext,
+    Path(workspace_ref): Path<String>,
 ) -> Result<Json<edgequake_core::snapshot::SnapshotManifest>, ApiError> {
     use crate::snapshot_export::{self, SnapshotExportSources};
     use edgequake_storage::traits::WorkspaceVectorConfig;
 
-    // 1. Resolve the workspace
-    let workspace = state
-        .workspace_service
-        .get_workspace(workspace_id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?
-        .ok_or_else(|| ApiError::NotFound(format!("Workspace {} not found", workspace_id)))?;
+    // 1. Resolve the workspace (UUID or slug — 2026-07-14 finalize-phase bug)
+    let workspace = resolve_workspace_ref(&state, &tenant_ctx, &workspace_ref).await?;
+    let workspace_id = workspace.workspace_id;
 
     // 2. Resolve the namespace PipelineConfig (workspace.slug == namespace slug)
     let registry = state
@@ -4225,5 +4285,326 @@ mod namespace_cascade_tests {
             .await
             .expect("workspace lookup");
         assert!(ws.is_none(), "workspace row deleted last");
+    }
+
+    /// describe_namespace exposes the paired workspace UUID (additive field).
+    ///
+    /// Agent tool kits only see slugs from list/describe, while the
+    /// workspace-scoped maintenance endpoints key on the UUID — exposing
+    /// `workspace_id` here closes that loop (2026-07-14 live finalize-phase bug).
+    #[tokio::test]
+    async fn test_describe_namespace_exposes_workspace_id() {
+        // preexisting(): the namespace META row exists for any slug probed.
+        let registry = Arc::new(CascadeTestRegistry::preexisting());
+        let state = state_with_registry(registry).await;
+        let tenant_id = Uuid::new_v4();
+        seed_tenant(&state, tenant_id, "describe-tenant").await;
+
+        // Insert the paired workspace directly (workspace.slug == namespace slug).
+        let mut ws = edgequake_core::Workspace::new(tenant_id, "Describe WS", "describe-ns");
+        let workspace_id = Uuid::new_v4();
+        ws.workspace_id = workspace_id;
+        state
+            .workspace_service
+            .insert_workspace(ws)
+            .await
+            .expect("insert workspace");
+
+        let Json(detail) = crate::handlers::namespace::describe_namespace(
+            State(state.clone()),
+            Path("describe-ns".to_string()),
+        )
+        .await
+        .expect("describe_namespace must succeed");
+        assert_eq!(
+            detail.workspace_id,
+            Some(workspace_id),
+            "describe_namespace must expose the paired workspace UUID"
+        );
+
+        // A namespace with NO paired workspace still describes fine — the new
+        // field is additive (None), never an error.
+        let Json(orphan) = crate::handlers::namespace::describe_namespace(
+            State(state),
+            Path("orphan-ns".to_string()),
+        )
+        .await
+        .expect("describe_namespace must not fail when no workspace pairs the slug");
+        assert_eq!(orphan.workspace_id, None);
+    }
+}
+
+/// Slug-or-UUID resolution for the workspace-scoped maintenance endpoints
+/// (`stats` / `rebuild-embeddings` / `rebuild-knowledge-graph` / `export-snapshot`).
+///
+/// BUG (hit live twice, 2026-07-14, by an LLM orchestrator agent): these
+/// endpoints accepted ONLY the workspace UUID in the path while the agent-facing
+/// tool surface (list/describe) exposes slugs — so campaigns could never run
+/// their finalize phase (rebuild → export) autonomously. The fix resolves the
+/// path parameter as UUID-or-slug: a UUID keeps the exact previous behavior; a
+/// slug resolves via the canonical `WorkspaceService::get_workspace_by_slug`,
+/// STRICTLY scoped to the tenant from the auth context (`X-Tenant-ID`). Slug
+/// resolution never scans other tenants (this codebase has known fail-open
+/// isolation seams — this resolver must not add another).
+#[cfg(test)]
+mod workspace_ref_resolution_tests {
+    use super::*;
+    use crate::middleware::TenantContext;
+
+    /// Build a TenantContext with the given tenant_id (mirrors
+    /// `submit_extraction_batch_tests::tenant_ctx`).
+    fn tenant_ctx(tenant_id: Option<&str>) -> TenantContext {
+        TenantContext {
+            tenant_id: tenant_id.map(|s| s.to_string()),
+            user_id: None,
+            workspace_id: None,
+        }
+    }
+
+    /// Create a tenant + workspace pair in a fresh AppState::new_memory store
+    /// (mirrors `submit_extraction_batch_tests::create_test_workspace`, with a
+    /// caller-chosen tenant slug so one test can host two tenants).
+    async fn create_test_workspace(
+        state: &crate::state::AppState,
+        workspace_id: Uuid,
+        tenant_id: Uuid,
+        tenant_slug: &str,
+        workspace_slug: &str,
+    ) {
+        let tenant = edgequake_core::Tenant::new("Resolve Tenant", tenant_slug).with_id(tenant_id);
+        state
+            .workspace_service
+            .create_tenant(tenant)
+            .await
+            .expect("create tenant");
+        let mut ws = edgequake_core::Workspace::new(tenant_id, "Resolve WS", workspace_slug);
+        ws.workspace_id = workspace_id;
+        state
+            .workspace_service
+            .insert_workspace(ws)
+            .await
+            .expect("insert workspace");
+    }
+
+    fn kg_request() -> RebuildKnowledgeGraphRequest {
+        RebuildKnowledgeGraphRequest {
+            llm_model: None,
+            llm_provider: None,
+            force: true,
+            rebuild_embeddings: false,
+            max_documents: 100,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Resolver unit tests
+    // ------------------------------------------------------------------
+
+    /// A UUID path value and the workspace's slug resolve to the SAME workspace.
+    #[tokio::test]
+    async fn resolver_uuid_and_slug_resolve_same_workspace() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "res-tenant", "res-ws").await;
+        let ctx = tenant_ctx(Some(&tenant_id.to_string()));
+
+        let by_uuid = resolve_workspace_ref(&state, &ctx, &workspace_id.to_string())
+            .await
+            .expect("UUID path value must resolve");
+        let by_slug = resolve_workspace_ref(&state, &ctx, "res-ws")
+            .await
+            .expect("slug path value must resolve within the caller's tenant");
+
+        assert_eq!(by_uuid.workspace_id, workspace_id);
+        assert_eq!(by_slug.workspace_id, workspace_id, "slug must resolve to the same workspace as its UUID");
+    }
+
+    /// Tenant isolation: a slug belonging to ANOTHER tenant does NOT resolve
+    /// (masked as 404 per the T-29.2-02 no-existence-leak convention).
+    #[tokio::test]
+    async fn resolver_cross_tenant_slug_does_not_resolve() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let owner_tenant = Uuid::new_v4();
+        let caller_tenant = Uuid::new_v4(); // different tenant in auth context
+        create_test_workspace(&state, workspace_id, owner_tenant, "owner-tenant", "owner-ws").await;
+        // The caller tenant exists too (so the failure is scoping, not a missing tenant).
+        state
+            .workspace_service
+            .create_tenant(
+                edgequake_core::Tenant::new("Caller Tenant", "caller-tenant").with_id(caller_tenant),
+            )
+            .await
+            .expect("create caller tenant");
+
+        let ctx = tenant_ctx(Some(&caller_tenant.to_string()));
+        let result = resolve_workspace_ref(&state, &ctx, "owner-ws").await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound(_))),
+            "cross-tenant slug must NOT resolve (expected NotFound, got {:?})",
+            result.map(|ws| ws.workspace_id)
+        );
+    }
+
+    /// Slug resolution REQUIRES a tenant in the auth context — with no tenant
+    /// context it fails closed (no cross-tenant scan fallback).
+    #[tokio::test]
+    async fn resolver_slug_without_tenant_context_fails_closed() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "noctx-tenant", "noctx-ws").await;
+
+        let ctx = tenant_ctx(None);
+        let result = resolve_workspace_ref(&state, &ctx, "noctx-ws").await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound(_))),
+            "slug without tenant context must fail closed (expected NotFound, got {:?})",
+            result.map(|ws| ws.workspace_id)
+        );
+    }
+
+    /// UUID path value keeps the previous behavior: it resolves regardless of
+    /// tenant context (pre-existing seam — unchanged by this fix).
+    #[tokio::test]
+    async fn resolver_uuid_without_tenant_context_keeps_current_behavior() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "uuidctx-tenant", "uuidctx-ws").await;
+
+        let ctx = tenant_ctx(None);
+        let resolved = resolve_workspace_ref(&state, &ctx, &workspace_id.to_string())
+            .await
+            .expect("UUID path value must keep current (ungated) behavior");
+        assert_eq!(resolved.workspace_id, workspace_id);
+    }
+
+    // ------------------------------------------------------------------
+    // Endpoint-level tests (representative maintenance endpoints)
+    // ------------------------------------------------------------------
+
+    /// rebuild-knowledge-graph accepts a slug path param and operates on the
+    /// same workspace as its UUID.
+    #[tokio::test]
+    async fn rebuild_knowledge_graph_accepts_slug_path() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "kg-tenant", "kg-ws").await;
+        let ctx = tenant_ctx(Some(&tenant_id.to_string()));
+
+        let Json(by_slug) = rebuild_knowledge_graph(
+            State(state.clone()),
+            ctx.clone(),
+            Path("kg-ws".to_string()),
+            Json(kg_request()),
+        )
+        .await
+        .expect("rebuild-knowledge-graph must accept a slug path param");
+        assert_eq!(
+            by_slug.workspace_id, workspace_id,
+            "slug path param must resolve to the same workspace as its UUID"
+        );
+
+        let Json(by_uuid) = rebuild_knowledge_graph(
+            State(state),
+            ctx,
+            Path(workspace_id.to_string()),
+            Json(kg_request()),
+        )
+        .await
+        .expect("rebuild-knowledge-graph must still accept the UUID path param");
+        assert_eq!(by_uuid.workspace_id, workspace_id);
+    }
+
+    /// Endpoint-level tenant isolation: a cross-tenant slug is a 404 on the
+    /// maintenance endpoint itself.
+    #[tokio::test]
+    async fn rebuild_knowledge_graph_cross_tenant_slug_not_found() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let owner_tenant = Uuid::new_v4();
+        let caller_tenant = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, owner_tenant, "kgx-owner", "kgx-ws").await;
+
+        let result = rebuild_knowledge_graph(
+            State(state),
+            tenant_ctx(Some(&caller_tenant.to_string())),
+            Path("kgx-ws".to_string()),
+            Json(kg_request()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound(_))),
+            "cross-tenant slug on rebuild-knowledge-graph must be NotFound"
+        );
+    }
+
+    /// export-snapshot accepts a slug path param. AppState::new_memory has no
+    /// namespace registry, so a RESOLVED workspace surfaces as 501
+    /// NotImplemented (the check AFTER workspace resolution), while an unknown
+    /// slug is a 404 (never reaches the registry check) — proving the slug is
+    /// resolved exactly like the UUID.
+    #[tokio::test]
+    async fn export_snapshot_accepts_slug_path() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "exp-tenant", "exp-ws").await;
+        let ctx = tenant_ctx(Some(&tenant_id.to_string()));
+
+        let by_slug = export_workspace_snapshot(
+            State(state.clone()),
+            ctx.clone(),
+            Path("exp-ws".to_string()),
+        )
+        .await;
+        assert!(
+            matches!(by_slug, Err(ApiError::NotImplemented { .. })),
+            "known slug must resolve past workspace lookup (expected NotImplemented from the registry check)"
+        );
+
+        let by_uuid = export_workspace_snapshot(
+            State(state.clone()),
+            ctx.clone(),
+            Path(workspace_id.to_string()),
+        )
+        .await;
+        assert!(
+            matches!(by_uuid, Err(ApiError::NotImplemented { .. })),
+            "UUID must behave identically to the slug (NotImplemented from the registry check)"
+        );
+
+        let unknown = export_workspace_snapshot(State(state), ctx, Path("no-such-ws".to_string())).await;
+        assert!(
+            matches!(unknown, Err(ApiError::NotFound(_))),
+            "unknown slug must be NotFound (fails at resolution, before the registry check)"
+        );
+    }
+
+    /// GET /workspaces/{id}/stats was UUID-only too — it now accepts a slug.
+    #[tokio::test]
+    async fn workspace_stats_accepts_slug_path() {
+        let state = crate::state::AppState::new_memory(None::<String>).await;
+        let workspace_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        create_test_workspace(&state, workspace_id, tenant_id, "stats-tenant", "stats-ws").await;
+        let ctx = tenant_ctx(Some(&tenant_id.to_string()));
+
+        let Json(stats) = get_workspace_stats(
+            State(state.clone()),
+            ctx.clone(),
+            Path("stats-ws".to_string()),
+        )
+        .await
+        .expect("stats must accept a slug path param");
+        assert_eq!(stats.workspace_id, workspace_id, "slug stats must be for the same workspace as its UUID");
+
+        let Json(by_uuid) = get_workspace_stats(State(state), ctx, Path(workspace_id.to_string()))
+            .await
+            .expect("stats must still accept the UUID path param");
+        assert_eq!(by_uuid.workspace_id, workspace_id);
     }
 }

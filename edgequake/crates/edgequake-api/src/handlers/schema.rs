@@ -308,7 +308,14 @@ fn get_registry(state: &AppState) -> Result<&dyn edgequake_core::NamespaceRegist
 /// Phase 23 established workspace.slug == namespace slug (see
 /// `workspace_to_response` in workspaces.rs). Workspaces live under tenants,
 /// so this scans tenants and probes each by slug.
-async fn find_workspace_by_slug(
+///
+/// `pub(crate)` (2026-07-14): also used by `describe_namespace` to expose the
+/// paired workspace UUID (`workspace_id`) so agent tool kits can address the
+/// UUID-keyed workspace maintenance endpoints. Namespace slugs are the global
+/// isolation unit (one paired workspace per slug), so the cross-tenant probe is
+/// well-defined here; do NOT use it where a caller-supplied tenant context must
+/// scope the lookup (see `resolve_workspace_ref` in workspaces.rs).
+pub(crate) async fn find_workspace_by_slug(
     state: &AppState,
     slug: &str,
 ) -> Option<edgequake_core::types::Workspace> {
