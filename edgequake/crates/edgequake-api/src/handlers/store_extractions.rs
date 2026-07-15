@@ -42,7 +42,7 @@
 //! `embedding_provider.embed(&texts)` call — never one call per entity (50-100 sequential
 //! calls would risk rate limits + Lambda timeout).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -366,6 +366,15 @@ pub(crate) async fn store_extractions_core(
     }
 
     // 5. Materialize graph nodes + edges — SHARED with the rehydration/replay path.
+    //    Resolve the doc title from the ALREADY-LOADED metadata (title -> file_name ->
+    //    document_id fallback, copied from snapshot_export.rs::collect_workspace_documents)
+    //    — zero extra KV I/O on the live path (Phase 37 LINK-02).
+    let doc_title = metadata
+        .get("title")
+        .and_then(|v| v.as_str())
+        .or_else(|| metadata.get("file_name").and_then(|v| v.as_str()))
+        .unwrap_or(document_id)
+        .to_string();
     materialize_extractions_to_graph(
         state,
         &workspace_id_str,
@@ -374,6 +383,8 @@ pub(crate) async fn store_extractions_core(
         &req.entities,
         &req.relations,
         &now,
+        document_id,
+        &doc_title,
     )
     .await?;
 
@@ -419,6 +430,30 @@ pub(crate) async fn store_extractions_core(
 ///
 /// Graph writes ONLY — no embedding, no vector upserts, no document-status transition.
 /// Called from `store_extractions_core` (live) and `rehydrate_extractions` (replay).
+///
+/// # Entity -> source-document linkage (Phase 37 LINK-01/02/03)
+///
+/// `document_id` + `doc_title` are stamped onto EVERY node and edge this call touches as
+/// two array properties: `source_document_ids` and `source_document_titles`. Because
+/// `GraphStorage::upsert_node`/`upsert_edge` are full property-map REPLACE, not merge
+/// (`edgequake-storage/src/adapters/memory/graph.rs` — `nodes.insert(...)`), a naive
+/// scalar stamp would keep only the LAST-replayed document for an entity/relationship
+/// contributed by multiple documents. Instead this fn does a READ-UNION-WRITE: read the
+/// existing node/edge's arrays via `get_node`/`get_edge`, union in the incoming
+/// `document_id`/`doc_title` with `BTreeSet` (deterministic ordering — replay of the SAME
+/// record twice stays idempotent, and exports stay diff-stable), then write the unioned
+/// array back alongside the rest of the (still latest-write-wins) property map.
+///
+/// ## Accepted concurrency race (both reviewers flagged, MEDIUM)
+///
+/// `MemoryGraphStorage` holds its lock PER-OPERATION, not per-transaction, so two
+/// concurrent LIVE `store_extractions_core` calls touching the SAME entity/edge can each
+/// read the old property set before either writes back — one call's document linkage can
+/// be lost to a last-write-wins race. This is ACCEPTED for this phase (no
+/// transactional/locking scope is added here): sequential event-log replay
+/// (`rehydrate_extractions`, driven by `rebuild_knowledge_graph`) is the AUTHORITATIVE
+/// migration path and is NOT subject to this race (one record materialized at a time),
+/// guaranteeing ALL contributing docs end up linked after a rebuild.
 #[allow(clippy::too_many_arguments)]
 async fn materialize_extractions_to_graph(
     state: &AppState,
@@ -428,6 +463,8 @@ async fn materialize_extractions_to_graph(
     entities: &[ExtractedEntity],
     relations: &[ExtractedRelation],
     now: &str,
+    document_id: &str,
+    doc_title: &str,
 ) -> ApiResult<()> {
     for entity in entities {
         let normalized_name = normalize_entity_name(&entity.name);
@@ -445,6 +482,27 @@ async fn materialize_extractions_to_graph(
         properties.insert("tenant_id".to_string(), json!(tenant_id));
         properties.insert("workspace_id".to_string(), json!(workspace_id));
         properties.insert("updated_at".to_string(), json!(now));
+
+        // READ-UNION-WRITE source_document_ids/_titles (see fn doc above for the full
+        // rationale — upsert is REPLACE, so we must read the existing arrays first).
+        // ACCEPTED CONCURRENCY RACE: this get_node -> upsert_node is not atomic; see fn doc.
+        let existing = state.graph_storage.get_node(&node_id).await?;
+        let mut doc_ids: BTreeSet<String> = existing
+            .as_ref()
+            .and_then(|n| n.properties.get("source_document_ids"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        doc_ids.insert(document_id.to_string());
+        let mut doc_titles: BTreeSet<String> = existing
+            .as_ref()
+            .and_then(|n| n.properties.get("source_document_titles"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        doc_titles.insert(doc_title.to_string());
+        properties.insert("source_document_ids".to_string(), json!(doc_ids));
+        properties.insert("source_document_titles".to_string(), json!(doc_titles));
 
         state.graph_storage.upsert_node(&node_id, properties).await?;
     }
@@ -465,6 +523,27 @@ async fn materialize_extractions_to_graph(
         edge_properties.insert("tenant_id".to_string(), json!(tenant_id));
         edge_properties.insert("workspace_id".to_string(), json!(workspace_id));
         edge_properties.insert("updated_at".to_string(), json!(now));
+
+        // Same read-union-write stamping as entities (LINK-03) — see fn doc for the
+        // full read-union-write + accepted-concurrency-race rationale, which applies
+        // identically here via get_edge/upsert_edge.
+        let existing_edge = state.graph_storage.get_edge(&source_id, &target_id).await?;
+        let mut edge_doc_ids: BTreeSet<String> = existing_edge
+            .as_ref()
+            .and_then(|e| e.properties.get("source_document_ids"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        edge_doc_ids.insert(document_id.to_string());
+        let mut edge_doc_titles: BTreeSet<String> = existing_edge
+            .as_ref()
+            .and_then(|e| e.properties.get("source_document_titles"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        edge_doc_titles.insert(doc_title.to_string());
+        edge_properties.insert("source_document_ids".to_string(), json!(edge_doc_ids));
+        edge_properties.insert("source_document_titles".to_string(), json!(edge_doc_titles));
 
         state
             .graph_storage
@@ -517,9 +596,27 @@ pub(crate) async fn rehydrate_extractions(
             ))
         })?;
 
+        // Resolve the doc title from `{doc_id}-metadata` KV (title -> file_name ->
+        // document_id fallback, Phase 37 LINK-02 — same chain as the live path and
+        // snapshot_export.rs::collect_workspace_documents). TOLERANT of missing metadata:
+        // falls back to the raw document_id rather than hard-erroring the whole replay
+        // over one document's metadata gap (mirrors collect_workspace_documents).
+        let metadata_key = format!("{}-metadata", record.document_id);
+        let doc_title = match state.kv_storage.get_by_id(&metadata_key).await {
+            Ok(Some(metadata)) => metadata
+                .get("title")
+                .and_then(|v| v.as_str())
+                .or_else(|| metadata.get("file_name").and_then(|v| v.as_str()))
+                .unwrap_or(record.document_id.as_str())
+                .to_string(),
+            _ => record.document_id.clone(),
+        };
+
         // Scope ids from the AUTHORITATIVE workspace (not the record body) — the prefix
         // already guarantees tenant/workspace ownership; this keeps a tampered body from
-        // writing outside the workspace's id space.
+        // writing outside the workspace's id space. `record.document_id` is used ONLY as
+        // a READ-ONLY KV lookup key above and as the stamped source_document_ids value
+        // below — it never steers id scoping (Phase 37 T-37-01).
         let now = Utc::now().to_rfc3339();
         materialize_extractions_to_graph(
             state,
@@ -529,6 +626,8 @@ pub(crate) async fn rehydrate_extractions(
             &record.entities,
             &record.relations,
             &now,
+            &record.document_id,
+            &doc_title,
         )
         .await?;
         replayed += 1;
