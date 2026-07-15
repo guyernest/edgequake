@@ -1504,4 +1504,140 @@ mod tests {
         assert_eq!(docs[0].filename, "course.md");
         assert!(docs[0].content.contains("CS101"));
     }
+
+    // ========================================================================
+    // Phase 37: entity/relationship -> source-document linkage export round-trip guards
+    // (LINK-04, Test F entities + Test G relationships — Codex HIGH finding). Both PASS
+    // immediately: write_graph_files copies ALL node/edge properties verbatim except
+    // tenant_id/workspace_id (see write_graph_files above), so these are guard tests
+    // proving the exporter needs ZERO change once materialize_extractions_to_graph starts
+    // stamping source_document_ids/_titles (Task 2).
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_export_entities_jsonl_carries_source_document_linkage_verbatim() {
+        let (state, workspace) = fixture_state().await;
+        let ws_id = workspace.workspace_id.to_string();
+
+        let mut props = std::collections::HashMap::new();
+        props.insert("entity_type".to_string(), json!("COURSE"));
+        props.insert("description".to_string(), json!("Linked course"));
+        props.insert("workspace_id".to_string(), json!(ws_id.clone()));
+        props.insert(
+            "source_document_ids".to_string(),
+            json!(["doc1", "doc2"]),
+        );
+        props.insert(
+            "source_document_titles".to_string(),
+            json!(["course.md", "chapter2.md"]),
+        );
+        state
+            .graph_storage
+            .upsert_nodes_batch(&[("LINKED_ENTITY".to_string(), props)])
+            .await
+            .expect("nodes upsert");
+
+        let sources = sources_from_state(&state);
+        let target = tempfile::tempdir().expect("target dir");
+        let snapshot_uri = target.path().join("snapshot").display().to_string();
+
+        export_workspace_snapshot(
+            &sources,
+            &workspace,
+            "snapshot-ws",
+            &snapshot_uri,
+            "write-and-store",
+        )
+        .await
+        .expect("export");
+
+        let target_dir = std::path::PathBuf::from(&snapshot_uri);
+        let entities = read_jsonl(&target_dir.join(ENTITIES_FILE));
+        let linked = entities
+            .iter()
+            .find(|r| r.get("id").and_then(|v| v.as_str()) == Some("LINKED_ENTITY"))
+            .expect("LINKED_ENTITY record present in entities.jsonl");
+        let props = linked.get("properties").expect("properties field");
+        assert_eq!(
+            props
+                .get("source_document_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2),
+            "source_document_ids must survive write_graph_files verbatim"
+        );
+        assert_eq!(
+            props
+                .get("source_document_titles")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2),
+            "source_document_titles must survive write_graph_files verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_export_relationships_jsonl_carries_source_document_linkage_verbatim() {
+        let (state, workspace) = fixture_state().await;
+        let ws_id = workspace.workspace_id.to_string();
+
+        let mut edge_props = std::collections::HashMap::new();
+        edge_props.insert("relation_type".to_string(), json!("LINKED_TO"));
+        edge_props.insert("description".to_string(), json!("linked relation"));
+        edge_props.insert("workspace_id".to_string(), json!(ws_id.clone()));
+        edge_props.insert(
+            "source_document_ids".to_string(),
+            json!(["doc1", "doc2"]),
+        );
+        edge_props.insert(
+            "source_document_titles".to_string(),
+            json!(["course.md", "chapter2.md"]),
+        );
+        state
+            .graph_storage
+            .upsert_edges_batch(&[("CS101".to_string(), "CS401".to_string(), edge_props)])
+            .await
+            .expect("edges upsert");
+
+        let sources = sources_from_state(&state);
+        let target = tempfile::tempdir().expect("target dir");
+        let snapshot_uri = target.path().join("snapshot").display().to_string();
+
+        export_workspace_snapshot(
+            &sources,
+            &workspace,
+            "snapshot-ws",
+            &snapshot_uri,
+            "write-and-store",
+        )
+        .await
+        .expect("export");
+
+        let target_dir = std::path::PathBuf::from(&snapshot_uri);
+        let relationships = read_jsonl(&target_dir.join(RELATIONSHIPS_FILE));
+        let linked = relationships
+            .iter()
+            .find(|r| {
+                r.get("source").and_then(|v| v.as_str()) == Some("CS101")
+                    && r.get("target").and_then(|v| v.as_str()) == Some("CS401")
+            })
+            .expect("CS101->CS401 relationship record present in relationships.jsonl");
+        let props = linked.get("properties").expect("properties field");
+        assert_eq!(
+            props
+                .get("source_document_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2),
+            "source_document_ids must survive write_graph_files verbatim on edges"
+        );
+        assert_eq!(
+            props
+                .get("source_document_titles")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(2),
+            "source_document_titles must survive write_graph_files verbatim on edges"
+        );
+    }
 }

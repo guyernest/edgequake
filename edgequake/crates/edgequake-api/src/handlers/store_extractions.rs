@@ -691,6 +691,33 @@ mod tests {
             .expect("kv upsert");
     }
 
+    /// Like `fixture_document` but with an optional `title` field (Phase 37 LINK-02 title
+    /// resolution tests). `title: None` seeds a metadata record with NEITHER `title` nor
+    /// `file_name` — exercising the id-only fallback leg of the title resolution chain.
+    async fn fixture_document_with_title(
+        state: &AppState,
+        document_id: &str,
+        workspace_id: &str,
+        title: Option<&str>,
+    ) {
+        let mut metadata = json!({
+            "id": document_id,
+            "workspace_id": workspace_id,
+            "status": "chunked",
+        });
+        if let Some(t) = title {
+            metadata
+                .as_object_mut()
+                .expect("metadata is an object")
+                .insert("title".to_string(), json!(t));
+        }
+        state
+            .kv_storage
+            .upsert(&[(format!("{document_id}-metadata"), metadata)])
+            .await
+            .expect("kv upsert");
+    }
+
     fn sample_request(namespace: &str) -> StoreExtractionsRequest {
         StoreExtractionsRequest {
             namespace: namespace.to_string(),
@@ -1150,6 +1177,291 @@ mod tests {
             provider.call_count(),
             0,
             "document existence must be checked BEFORE any embed call"
+        );
+    }
+
+    // ========================================================================
+    // Phase 37: entity -> source-document linkage (LINK-01/02/03) — RED tests.
+    //
+    // These tests call ONLY the EXISTING public entry points (store_extractions_core /
+    // rehydrate_extractions) with their CURRENT signatures. They fail at RUNTIME (assertion
+    // on a missing/empty source_document_ids|_titles property), not at compile time — the
+    // stamping is added in Task 2 (GREEN).
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_materialize_unions_source_document_ids_across_docs() {
+        // LINK-01: an entity extracted from TWO documents in the SAME namespace must carry
+        // BOTH document ids in source_document_ids (set union, not last-write-wins).
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "union-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document(&state, "doc-a", &ws_id).await;
+        fixture_document(&state, "doc-b", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        let mut req_a = sample_request("help");
+        req_a.entities.truncate(1); // "Alice Smith" only
+        req_a.relations.clear();
+
+        let mut req_b = sample_request("help");
+        req_b.entities.truncate(1); // same "Alice Smith" name -> same scoped node
+        req_b.relations.clear();
+
+        store_extractions_core(&state, &workspace, provider.clone(), "doc-a", req_a)
+            .await
+            .expect("store doc-a");
+        store_extractions_core(&state, &workspace, provider.clone(), "doc-b", req_b)
+            .await
+            .expect("store doc-b");
+
+        let alice_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Alice Smith"));
+        let node = state
+            .graph_storage
+            .get_node(&alice_id)
+            .await
+            .expect("get_node")
+            .expect("node exists");
+        let ids: Vec<&str> = node
+            .properties
+            .get("source_document_ids")
+            .and_then(|v| v.as_array())
+            .expect("source_document_ids must be an array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "entity contributed by 2 docs must carry both doc ids (multi-doc union)"
+        );
+        assert!(ids.contains(&"doc-a"));
+        assert!(ids.contains(&"doc-b"));
+    }
+
+    #[tokio::test]
+    async fn test_materialize_resolves_source_document_titles_with_fallback() {
+        // LINK-02: title resolution -> title -> file_name -> document_id fallback chain.
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "title-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document_with_title(&state, "doc-titled", &ws_id, Some("Course Chapter 1")).await;
+        fixture_document_with_title(&state, "doc-untitled", &ws_id, None).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        let mut req_titled = sample_request("help");
+        req_titled.entities.truncate(1);
+        req_titled.entities[0].name = "Titled Entity".to_string();
+        req_titled.relations.clear();
+
+        let mut req_untitled = sample_request("help");
+        req_untitled.entities.truncate(1);
+        req_untitled.entities[0].name = "Untitled Entity".to_string();
+        req_untitled.relations.clear();
+
+        store_extractions_core(&state, &workspace, provider.clone(), "doc-titled", req_titled)
+            .await
+            .expect("store titled doc");
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc-untitled",
+            req_untitled,
+        )
+        .await
+        .expect("store untitled doc");
+
+        let titled_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Titled Entity"));
+        let titled_node = state
+            .graph_storage
+            .get_node(&titled_id)
+            .await
+            .expect("get_node")
+            .expect("titled node exists");
+        let titled_titles: Vec<&str> = titled_node
+            .properties
+            .get("source_document_titles")
+            .and_then(|v| v.as_array())
+            .expect("source_document_titles must be an array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            titled_titles,
+            vec!["Course Chapter 1"],
+            "title present in metadata must be used verbatim"
+        );
+
+        let untitled_id =
+            scoped_node_id(&ws_id, "help", &normalize_entity_name("Untitled Entity"));
+        let untitled_node = state
+            .graph_storage
+            .get_node(&untitled_id)
+            .await
+            .expect("get_node")
+            .expect("untitled node exists");
+        let untitled_titles: Vec<&str> = untitled_node
+            .properties
+            .get("source_document_titles")
+            .and_then(|v| v.as_array())
+            .expect("source_document_titles must be an array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            untitled_titles,
+            vec!["doc-untitled"],
+            "fallback to document_id when title/file_name are absent"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_materialize_source_document_ids_idempotent_on_replay_of_same_doc() {
+        // LINK-01: replaying the SAME record twice must keep source_document_ids.len() == 1
+        // (set semantics, not accumulation) — Pitfall 7.
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "idempotent-link-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document(&state, "doc1", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        for _ in 0..2 {
+            store_extractions_core(
+                &state,
+                &workspace,
+                provider.clone(),
+                "doc1",
+                sample_request("help"),
+            )
+            .await
+            .expect("store_extractions_core");
+        }
+
+        let alice_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Alice Smith"));
+        let node = state
+            .graph_storage
+            .get_node(&alice_id)
+            .await
+            .expect("get_node")
+            .expect("node exists");
+        let ids = node
+            .properties
+            .get("source_document_ids")
+            .and_then(|v| v.as_array())
+            .expect("source_document_ids must be an array");
+        assert_eq!(
+            ids.len(),
+            1,
+            "replaying the SAME doc twice must not duplicate the id (set semantics)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_materialize_unions_source_document_ids_on_edges() {
+        // LINK-03: relationships get the SAME read-union-write treatment as entities.
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "edge-union-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document(&state, "doc-a", &ws_id).await;
+        fixture_document(&state, "doc-b", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        // sample_request already carries the Alice-WORKS_AT-Acme relation.
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc-a",
+            sample_request("help"),
+        )
+        .await
+        .expect("store doc-a");
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc-b",
+            sample_request("help"),
+        )
+        .await
+        .expect("store doc-b");
+
+        let alice_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Alice Smith"));
+        let acme_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Acme Corp"));
+        let edge = state
+            .graph_storage
+            .get_edge(&alice_id, &acme_id)
+            .await
+            .expect("get_edge")
+            .expect("edge exists");
+        let ids: Vec<&str> = edge
+            .properties
+            .get("source_document_ids")
+            .and_then(|v| v.as_array())
+            .expect("source_document_ids must be an array on edges too")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "relationship contributed by 2 docs must carry both doc ids"
+        );
+        assert!(ids.contains(&"doc-a"));
+        assert!(ids.contains(&"doc-b"));
+    }
+
+    #[tokio::test]
+    async fn test_rehydrate_extractions_preserves_source_document_linkage() {
+        // LINK-01: linkage stamped by the live path must survive a container-recycle +
+        // rehydrate_extractions replay (the same container-recycle simulation as
+        // test_rehydrate_extractions_rebuilds_graph_without_reembedding).
+        let state = AppState::test_state();
+        let workspace = fixture_workspace(&state, "rehydrate-link-ws").await;
+        let ws_id = workspace.workspace_id.to_string();
+        fixture_document(&state, "doc1", &ws_id).await;
+        let provider = Arc::new(CountingEmbeddingProvider::new(1536));
+
+        store_extractions_core(
+            &state,
+            &workspace,
+            provider.clone(),
+            "doc1",
+            sample_request("help"),
+        )
+        .await
+        .expect("store_extractions_core");
+
+        let mut recycled = state.clone();
+        recycled.graph_storage = Arc::new(edgequake_storage::adapters::memory::MemoryGraphStorage::new(
+            "test",
+        ));
+
+        let replayed = rehydrate_extractions(&recycled, &workspace)
+            .await
+            .expect("rehydrate_extractions");
+        assert_eq!(replayed, 1, "one logged document replayed");
+
+        let alice_id = scoped_node_id(&ws_id, "help", &normalize_entity_name("Alice Smith"));
+        let node = recycled
+            .graph_storage
+            .get_node(&alice_id)
+            .await
+            .expect("get_node")
+            .expect("alice node rehydrated with same scoped id");
+        let ids: Vec<&str> = node
+            .properties
+            .get("source_document_ids")
+            .and_then(|v| v.as_array())
+            .expect("source_document_ids must survive replay")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["doc1"],
+            "replay must re-stamp the id from the event-log record's document_id"
         );
     }
 }
