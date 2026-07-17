@@ -809,6 +809,65 @@ pub async fn create_workspace(
         );
     }
 
+    // ===================================================================
+    // Phase 40 Plan 02 (D-05): `<slug>-query` McpServer registry seed-write.
+    //
+    // The join point the live embedding-key chain (Plans 40-04/40-05)
+    // resolves against. Runs only when THIS APPSTATE is actually
+    // DynamoDB-backed (`state.kv_namespace_registry.is_some()` -- set by
+    // `AppState::new_dynamodb`, `None` for `new_memory` and every other
+    // in-memory constructor, `state.rs:486/641/1048/1158/1435`). This is a
+    // RUNTIME check, not just the `aws-namespace` COMPILE-TIME feature gate
+    // below: the feature only makes the field exist; in-memory test/dev
+    // AppStates compiled with the feature on would otherwise still attempt
+    // (and fail) a real DynamoDB write with no McpServer table configured.
+    //
+    // Non-atomic w.r.t. the workspace row above (Codex HIGH — Gemini's
+    // "atomic" framing rejected: these are two separate DDB writes). On
+    // failure we surface a REAL error (never swallow it) so the operator
+    // can retry; `seed_query_server_row`'s conditional PutItem
+    // (`attribute_not_exists(id)`) makes that retry reconcilable — it will
+    // never clobber an already-deployed row's `functionArn`/`status`. We
+    // deliberately do NOT roll back the just-created workspace/namespace on
+    // seed-write failure (unlike the cascade above): the seed is designed
+    // to be independently retried/reconciled, not treated as part of one
+    // all-or-nothing transaction with the workspace row.
+    //
+    // `organization_id` is sourced from `tenant.tenant_id` — the ALREADY
+    // fetched-and-validated Tenant record (via `get_tenant` above, which
+    // 404s if the tenant doesn't exist) — never the raw pre-validation path
+    // parameter, and never hardcoded (T-40-05).
+    //
+    // `embedding_model` mirrors the just-created workspace record's
+    // `embedding_model` field (SPEC §4 source of truth — ingestion
+    // continues reading the WORKSPACE record for the actual embedding
+    // call; this seed copy is deploy-time-config only). `read_only` is
+    // `None` today: `CreateWorkspaceApiRequest` carries no posture field,
+    // so the seed helper's fail-closed `true` default applies (Codex HIGH
+    // — CFG-02 posture does not exist at workspace-create time; the real
+    // deploy-upsert overwrites this authoritatively once a posture is
+    // known, D-12). Re-embed-on-model-change for an already-populated
+    // workspace is explicitly out of scope (SPEC §4) — not implemented
+    // here.
+    #[cfg(feature = "aws-namespace")]
+    if state.kv_namespace_registry.is_some() {
+        crate::registry_seed::seed_query_server_row(
+            &workspace.slug,
+            &tenant.tenant_id.to_string(),
+            &workspace.embedding_model,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            ApiError::Internal(format!(
+                "Workspace '{}' was created, but the registry seed-write failed: {}. \
+                 This is safe to retry — the seed-write is idempotent (conditional \
+                 create) and will not clobber an existing row.",
+                workspace.slug, e
+            ))
+        })?;
+    }
+
     let response = workspace_to_response(&workspace);
 
     tracing::info!(
