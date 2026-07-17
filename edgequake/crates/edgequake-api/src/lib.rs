@@ -103,6 +103,8 @@ pub mod pipeline_progress_callback;
 pub mod processor;
 pub mod provider_types;
 pub mod providers;
+#[cfg(feature = "aws-namespace")]
+pub mod registry_seed;
 pub mod routes;
 pub mod server;
 pub mod services;
