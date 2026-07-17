@@ -69,6 +69,7 @@ use std::collections::HashMap;
 
 use edgequake_storage_aws::aws_sdk_dynamodb::types::AttributeValue;
 use thiserror::Error;
+use tracing::{info, warn};
 
 use crate::error::ApiError;
 
@@ -121,32 +122,188 @@ const FAIL_CLOSED_READ_ONLY: bool = true;
 
 /// Build the flat DynamoDB item for the `<slug>-query` McpServer seed row.
 ///
-/// Pure, offline-testable — no AWS I/O.
-///
-/// RED (Phase 40-02 Task 1, TDD): stub — always returns an empty map. The
-/// GREEN commit implements the real, pinned item shape.
+/// Pure, offline-testable — no AWS I/O. Mirrors the flat item shape
+/// `register-mcp-server/handler.ts` already writes to this same table (no
+/// `__typename`/DataStore sync metadata, Pitfall 7).
 pub fn build_seed_item(
-    _slug: &str,
-    _organization_id: &str,
-    _embedding_model: &str,
-    _read_only: Option<bool>,
+    slug: &str,
+    organization_id: &str,
+    embedding_model: &str,
+    read_only: Option<bool>,
 ) -> Result<HashMap<String, AttributeValue>, RegistrySeedError> {
-    Ok(HashMap::new())
+    if embedding_model.trim().is_empty() {
+        return Err(RegistrySeedError::EmptyModel);
+    }
+
+    let read_only = read_only.unwrap_or(FAIL_CLOSED_READ_ONLY);
+
+    let mut embedding_config = HashMap::new();
+    embedding_config.insert(
+        "EMBEDDING_MODEL".to_string(),
+        AttributeValue::S(embedding_model.to_string()),
+    );
+
+    let mut item = HashMap::new();
+    item.insert("id".to_string(), AttributeValue::S(seed_id(slug)));
+    item.insert(
+        "organizationId".to_string(),
+        AttributeValue::S(organization_id.to_string()),
+    );
+    item.insert(
+        "status".to_string(),
+        AttributeValue::S(SEED_STATUS.to_string()),
+    );
+    item.insert("readOnly".to_string(), AttributeValue::Bool(read_only));
+    item.insert(
+        "embeddingConfig".to_string(),
+        AttributeValue::M(embedding_config),
+    );
+    // NOTE: `functionArn` is intentionally ABSENT here — SPEC §3/§6: this is
+    // what keeps the seed invisible to sync-secrets' getAllDeployedServers()
+    // scan filter (`attribute_exists(functionArn) OR ...`) until the real
+    // deploy sets it.
+
+    Ok(item)
+}
+
+/// The seed row's DynamoDB `id` for a given workspace slug: `<slug>-query`.
+/// MUST equal the org-credentials JSON key (SPEC §1) and the sync-secrets
+/// `serverId`.
+fn seed_id(slug: &str) -> String {
+    format!("{slug}-query")
 }
 
 /// Idempotently seed the `<slug>-query` McpServer row.
 ///
-/// RED (Phase 40-02 Task 1, TDD): stub — not yet implemented. The GREEN
-/// commit adds the real conditional `PutItem` + reconciliation logic.
+/// Builds its own `aws_sdk_dynamodb::Client` from the Lambda's default AWS
+/// config (region/credentials from the environment, same pattern as
+/// `DynamoKVStorage::new`) and writes against the table named by the
+/// `MCP_SERVERS_TABLE` env var (already wired to `pmcp-graphrag-api` per the
+/// companion pmcp-run-side commit, `graphrag-api.ts:555`).
+///
+/// Uses a conditional `PutItem` (`attribute_not_exists(id)`) so a retried
+/// workspace-create never clobbers an already-deployed row's
+/// `functionArn`/`status`/URLs (Codex HIGH, T-40-26). On
+/// `ConditionalCheckFailedException`, the row already exists — fetch it and
+/// verify `organizationId` matches (reconciliation, not overwrite).
 pub async fn seed_query_server_row(
-    _organization_id: &str,
-    _slug: &str,
-    _embedding_model: &str,
-    _read_only: Option<bool>,
+    slug: &str,
+    organization_id: &str,
+    embedding_model: &str,
+    read_only: Option<bool>,
 ) -> Result<(), RegistrySeedError> {
-    Err(RegistrySeedError::DynamoDb(
-        "seed_query_server_row not yet implemented (RED stub)".to_string(),
-    ))
+    let table_name = std::env::var("MCP_SERVERS_TABLE").map_err(|_| {
+        RegistrySeedError::DynamoDb(
+            "MCP_SERVERS_TABLE env var not set — cannot seed <slug>-query McpServer row"
+                .to_string(),
+        )
+    })?;
+
+    let aws_config = edgequake_storage_aws::aws_config::load_defaults(
+        edgequake_storage_aws::aws_config::BehaviorVersion::latest(),
+    )
+    .await;
+    let client = edgequake_storage_aws::aws_sdk_dynamodb::Client::new(&aws_config);
+
+    seed_query_server_row_with_client(
+        &client,
+        &table_name,
+        slug,
+        organization_id,
+        embedding_model,
+        read_only,
+    )
+    .await
+}
+
+/// Same as [`seed_query_server_row`], but takes an already-constructed
+/// client — split out for future testability (mirrors
+/// `DynamoKVStorage::new_with_client`'s existing pattern in this workspace).
+async fn seed_query_server_row_with_client(
+    client: &edgequake_storage_aws::aws_sdk_dynamodb::Client,
+    table_name: &str,
+    slug: &str,
+    organization_id: &str,
+    embedding_model: &str,
+    read_only: Option<bool>,
+) -> Result<(), RegistrySeedError> {
+    let item = build_seed_item(slug, organization_id, embedding_model, read_only)?;
+    let id = seed_id(slug);
+
+    let result = client
+        .put_item()
+        .table_name(table_name)
+        .set_item(Some(item))
+        .condition_expression("attribute_not_exists(id)")
+        .send()
+        .await;
+
+    match result {
+        Ok(_) => {
+            info!(seed_id = %id, organization_id, "Seeded <slug>-query McpServer row");
+            Ok(())
+        }
+        Err(err) => {
+            let is_conditional_check_failed = err
+                .as_service_error()
+                .map(|e| e.is_conditional_check_failed_exception())
+                .unwrap_or(false);
+
+            if is_conditional_check_failed {
+                warn!(
+                    seed_id = %id,
+                    "<slug>-query McpServer row already exists — reconciling instead of \
+                     overwriting deploy-owned fields"
+                );
+                reconcile_existing_row(client, table_name, &id, organization_id).await
+            } else {
+                Err(RegistrySeedError::DynamoDb(format!("{err:?}")))
+            }
+        }
+    }
+}
+
+/// Verify a pre-existing seed row's `organizationId` matches, without
+/// touching any deploy-owned fields (no overwrite — reconciliation only,
+/// per SPEC §5's field-scoped-update invariant).
+async fn reconcile_existing_row(
+    client: &edgequake_storage_aws::aws_sdk_dynamodb::Client,
+    table_name: &str,
+    id: &str,
+    expected_organization_id: &str,
+) -> Result<(), RegistrySeedError> {
+    let result = client
+        .get_item()
+        .table_name(table_name)
+        .key("id", AttributeValue::S(id.to_string()))
+        .send()
+        .await
+        .map_err(|err| RegistrySeedError::DynamoDb(format!("{err:?}")))?;
+
+    let Some(item) = result.item else {
+        // The row reported ConditionalCheckFailed on create but is now
+        // missing (e.g. a concurrent delete) — surface a real error so the
+        // caller can retry; never silently succeed.
+        return Err(RegistrySeedError::DynamoDb(format!(
+            "seed row {id} reported ConditionalCheckFailed on create but is now missing"
+        )));
+    };
+
+    let existing_org = item
+        .get("organizationId")
+        .and_then(|v| v.as_s().ok())
+        .cloned()
+        .unwrap_or_default();
+
+    if existing_org != expected_organization_id {
+        return Err(RegistrySeedError::OrganizationMismatch {
+            id: id.to_string(),
+            existing_org,
+            expected_org: expected_organization_id.to_string(),
+        });
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
