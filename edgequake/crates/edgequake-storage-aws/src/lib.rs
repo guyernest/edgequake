@@ -57,6 +57,9 @@ pub mod s3_vector;
 #[cfg(feature = "s3vectors")]
 pub mod s3_vectors;
 
+#[cfg(feature = "s3vectors")]
+pub mod s3_workspace_vector_registry;
+
 #[cfg(feature = "neptune")]
 pub mod gremlin_helpers;
 
@@ -88,6 +91,12 @@ pub use s3_vector::{S3Config, S3VectorStorage};
 
 #[cfg(feature = "s3vectors")]
 pub use s3_vectors::{S3VectorsConfig, S3VectorsStorage};
+
+#[cfg(feature = "s3vectors")]
+pub use s3_workspace_vector_registry::{
+    resolve_vector_bucket_from_env, resolve_vector_bucket_name, S3WorkspaceVectorRegistry,
+    VECTOR_BUCKET_ENV,
+};
 
 #[cfg(feature = "neptune")]
 pub use neptune_graph::{NamespaceMode, NeptuneConfig, NeptuneGraphStorage};
