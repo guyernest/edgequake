@@ -419,11 +419,16 @@ pub(crate) async fn get_workspace_vector_storage_strict(
         }
     };
 
-    // Create workspace-specific vector storage config
+    // Create workspace-specific vector storage config.
+    // Phase 40 Plan 01 (D-04 fix, Rule-1 deviation): this function is the ACTUAL
+    // vector-storage resolver `store_extractions_core` calls on the ingestion
+    // write-back path -- namespace must be the REAL workspace slug, not the
+    // literal "default", or the vector registry derives the WRONG S3 Vectors
+    // index name (`{namespace}-embeddings`) for every real ingest.
     let config = WorkspaceVectorConfig {
         workspace_id: workspace_uuid,
         dimension: workspace.embedding_dimension,
-        namespace: "default".to_string(),
+        namespace: workspace.slug.clone(),
     };
 
     debug!(

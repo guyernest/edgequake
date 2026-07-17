@@ -653,11 +653,15 @@ impl DocumentTaskProcessor {
 
         match workspace_service.get_workspace(workspace_uuid).await {
             Ok(Some(ws)) => {
-                // Create workspace-specific vector storage with correct dimension
+                // Create workspace-specific vector storage with correct dimension.
+                // Phase 40 Plan 01 (D-04 fix): namespace must be the REAL workspace
+                // slug, not the literal "default" -- the vector registry derives its
+                // S3 Vectors index name (`{namespace}-embeddings`) from this field, and
+                // the live query side reads that exact same per-slug index.
                 let config = WorkspaceVectorConfig {
                     workspace_id: workspace_uuid,
                     dimension: ws.embedding_dimension,
-                    namespace: "default".to_string(),
+                    namespace: ws.slug.clone(),
                 };
 
                 match self.vector_registry.get_or_create(config).await {
