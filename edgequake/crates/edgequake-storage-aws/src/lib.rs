@@ -70,6 +70,9 @@ pub mod neptune_graph;
 pub mod dynamodb_kv;
 
 #[cfg(feature = "dynamodb")]
+pub mod kv_namespace_registry;
+
+#[cfg(feature = "dynamodb")]
 pub mod dynamodb_namespace;
 
 #[cfg(feature = "dynamodb")]
@@ -103,6 +106,9 @@ pub use neptune_graph::{NamespaceMode, NeptuneConfig, NeptuneGraphStorage};
 
 #[cfg(feature = "dynamodb")]
 pub use dynamodb_kv::{DynamoKVConfig, DynamoKVStorage};
+
+#[cfg(feature = "dynamodb")]
+pub use kv_namespace_registry::KvNamespaceRegistry;
 
 #[cfg(feature = "dynamodb")]
 pub use dynamodb_namespace::{DynamoNamespaceConfig, DynamoNamespaceRegistry, NamespaceListItem};

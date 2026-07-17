@@ -319,6 +319,14 @@ pub struct AppState {
     /// Avoids re-creating storage instances per request.
     pub namespace_storage_cache: NamespaceStorageCache,
 
+    /// Namespace-scoped (workspace-slug-scoped) DynamoDB KV factory (Phase 40 Plan
+    /// 01, D-04 fix). Lets the ingestion write path obtain a `DynamoKVStorage`
+    /// handle whose partition is the REAL workspace slug, instead of the
+    /// app-global `kv_storage` field above (partition `"default"`).
+    /// `None` when DynamoDB namespace storage is not configured (e.g. memory mode).
+    #[cfg(feature = "aws-namespace")]
+    pub kv_namespace_registry: Option<Arc<edgequake_storage_aws::KvNamespaceRegistry>>,
+
     /// Factory for creating namespace-scoped BM25 storage instances.
     /// None when BM25/Athena is not configured (hybrid retrieval falls back to vector-only).
     pub bm25_storage_factory: Option<Arc<dyn Bm25StorageFactory>>,
@@ -474,6 +482,8 @@ impl AppState {
             namespace_registry: None,
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: None,
             bm25_storage_factory: None,
             raw_docs: Arc::new(
                 // These constructors are synchronous but always called from within an async
@@ -627,6 +637,8 @@ impl AppState {
             namespace_registry: None,
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: None,
             bm25_storage_factory: None,
             // Phase 30 fix (completion): new_memory is now async (live-lambda cold-start
             // path), so await RawDocsStorage::new directly. The prior Handle::current()
@@ -717,9 +729,19 @@ impl AppState {
 
         // --- The three DURABLE stores, all from the ONE passed-in client (cloned). ---
         // KV namespace "default" matches MemoryKVStorage::new("default") — a single global
-        // KV instance keyed by document id, NOT per-workspace.
+        // KV instance keyed by document id, NOT per-workspace. Retained for the existing
+        // admin-Lambda document bookkeeping surface (documents.rs); the NEW namespace-scoped
+        // factory below (Phase 40 Plan 01, D-04 fix) is a SEPARATE, additive seam for the
+        // ingestion durability path to obtain a real-slug-partitioned KV handle per operation.
         let kv_storage = Arc::new(DynamoKVStorage::new_with_client(
-            DynamoKVConfig::new(kv_table, "default"),
+            DynamoKVConfig::new(kv_table.clone(), "default"),
+            client.clone(),
+        ));
+        // Namespace-scoped (workspace-slug-scoped) KV factory — same table, same shared
+        // client, but `get_or_create(slug)` returns a handle partitioned under the REAL
+        // slug instead of the literal "default" (RESEARCH Defect B / D-04).
+        let kv_namespace_registry = Arc::new(edgequake_storage_aws::KvNamespaceRegistry::new(
+            kv_table,
             client.clone(),
         ));
         let workspace_service: SharedWorkspaceService = Arc::new(DynamoWorkspaceService::new(
@@ -739,7 +761,11 @@ impl AppState {
                 client.clone(),
             ));
 
-        // vector_storage / graph_storage stay in-memory (extraction pipeline deferred — out of scope).
+        // vector_storage (the single default/global handle used by the legacy query
+        // engines) / graph_storage stay in-memory (extraction pipeline deferred — out of
+        // scope; graph durability is accepted-milestone in-memory-plus-snapshot-export
+        // design, not a Phase 40 target). The PER-WORKSPACE vector_registry below is now
+        // durable (S3 Vectors-backed) — see Phase 40 Plan 01, D-04.
         let vector_storage = Arc::new(MemoryVectorStorage::new("default", embedding_dim));
         let graph_storage = Arc::new(MemoryGraphStorage::new("default"));
 
@@ -748,7 +774,8 @@ impl AppState {
             dimension = embedding_dim,
             storage_type = "dynamodb",
             namespace = "default",
-            "DynamoDB admin stores initialized (namespace registry + workspace service + KV)"
+            "DynamoDB admin stores initialized (namespace registry + workspace service + KV + \
+             namespace-scoped KV factory)"
         );
 
         // Create conversation service
@@ -790,11 +817,24 @@ impl AppState {
             .with_reranker(reranker),
         );
 
-        // Create workspace vector registry for per-workspace dimensions
+        // Create the DURABLE (S3 Vectors-backed) workspace vector registry --
+        // replaces the prior in-memory-only registry (RESEARCH Defect A /
+        // Phase 40 Plan 01, D-04 fix). Derives its S3 Vectors index name from the
+        // caller-supplied namespace slug at get_or_create time -- never by looking up
+        // a workspace record itself. Fails closed at cold start if the S3 Vectors
+        // bucket env var is not configured -- a mis-provisioned Lambda errors loudly
+        // here rather than silently falling back to an in-memory (non-durable)
+        // registry.
         let vector_registry: Arc<dyn edgequake_storage::traits::WorkspaceVectorRegistry> =
-            Arc::new(MemoryWorkspaceVectorRegistry::new(
-                Arc::clone(&vector_storage) as Arc<dyn edgequake_storage::traits::VectorStorage>,
-            ));
+            Arc::new(
+                edgequake_storage_aws::S3WorkspaceVectorRegistry::from_env(embedding_dim)
+                    .await
+                    .expect(
+                        "Failed to initialize the S3 Vectors-backed workspace vector \
+                         registry (is the VECTOR_BUCKET environment variable set to a \
+                         valid S3 Vectors bucket name?)",
+                    ),
+            );
 
         // Create auth services
         let auth_config = AuthConfig::default();
@@ -847,6 +887,8 @@ impl AppState {
             namespace_registry: Some(namespace_registry),
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: Some(kv_namespace_registry),
             bm25_storage_factory: None,
             raw_docs: Arc::new(
                 edgequake_storage_aws::RawDocsStorage::new(
@@ -1002,6 +1044,8 @@ impl AppState {
             namespace_registry: None,
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: None,
             bm25_storage_factory: None,
             // Phase 30 fix: new_memory_from_backends is async (baked-lambda cold-start path),
             // so await RawDocsStorage::new directly. The prior Handle::current().block_on()
@@ -1110,6 +1154,8 @@ impl AppState {
             namespace_registry: None,
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: None,
             bm25_storage_factory: None,
             // Phase 33-12: construct RawDocsStorage without block_on (which panics
             // inside a tokio runtime) by spawning a dedicated OS thread. The empty-bucket
@@ -1385,6 +1431,8 @@ impl AppState {
             namespace_registry: None,
             namespace_storage_factory: None,
             namespace_storage_cache: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "aws-namespace")]
+            kv_namespace_registry: None,
             bm25_storage_factory: None,
             raw_docs: Arc::new(
                 edgequake_storage_aws::RawDocsStorage::new(
