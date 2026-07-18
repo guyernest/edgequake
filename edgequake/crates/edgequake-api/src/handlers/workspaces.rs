@@ -2567,15 +2567,25 @@ pub async fn export_workspace_snapshot(
         ))
     })?;
 
-    // 3. Resolve workspace-scoped vector storage (per-workspace dimensions)
+    // 3. Resolve workspace-scoped vector storage (per-workspace dimensions).
+    //
+    // Phase 40 Plan 09 Defect B (D-04 fix, 40-03-SC1-EVIDENCE.md Check 3b/4): on a
+    // cold container's FIRST touch of this workspace (`vector_registry.get` cache
+    // miss — no prior same-container ingest warmed it), `WorkspaceVectorConfig::new`
+    // defaulted `namespace` to the literal `"default"`, so `get_or_create` derived
+    // the WRONG S3 Vectors index (`default-embeddings` instead of
+    // `{workspace.slug}-embeddings`) and silently exported `vectors: 0` even though
+    // the real data was durably persisted. `.with_namespace(workspace.slug.clone())`
+    // mirrors 40-01's identical fix in processor.rs/documents.rs's
+    // `get_workspace_vector_storage_strict`.
     let vector_storage = match state.vector_registry.get(&workspace_id).await {
         Some(storage) => storage,
         None => state
             .vector_registry
-            .get_or_create(WorkspaceVectorConfig::new(
-                workspace_id,
-                workspace.embedding_dimension,
-            ))
+            .get_or_create(
+                WorkspaceVectorConfig::new(workspace_id, workspace.embedding_dimension)
+                    .with_namespace(workspace.slug.clone()),
+            )
             .await
             .map_err(|e| {
                 ApiError::Internal(format!(
@@ -2599,9 +2609,15 @@ pub async fn export_workspace_snapshot(
         ))
     })?;
 
-    // 5. Run the export
+    // 5. Run the export.
+    //
+    // Phase 40 Plan 09 (D-04 fix): resolve the SAME slug-scoped KV handle
+    // documents.rs/store_extractions.rs write document/chunk KV through — export
+    // reads must land on the SAME partition ingest wrote, or export finds nothing
+    // for any workspace whose documents moved off the app-global "default" partition.
+    let doc_kv = state.document_kv(&workspace.slug).await;
     let sources = SnapshotExportSources {
-        kv_storage: Arc::clone(&state.kv_storage),
+        kv_storage: doc_kv,
         graph_storage: Arc::clone(&state.graph_storage),
         vector_storage,
         embedding_provider,

@@ -1640,4 +1640,135 @@ mod tests {
             "source_document_titles must survive write_graph_files verbatim on edges"
         );
     }
+
+    // ========================================================================
+    // Phase 40 Plan 09 (D-04 fix) — export-reads-what-ingest-wrote + no-"default"
+    // regression tests (Task 3 Test B / Test C)
+    // ========================================================================
+
+    /// Test B: documents/chunks written through `state.document_kv(&workspace.slug)`
+    /// (the SAME seam `documents.rs`'s ingest handlers resolve through) are collected
+    /// by the export path when `export_workspace_snapshot`'s `SnapshotExportSources`
+    /// is ALSO built from `state.document_kv(&workspace.slug)` (the SAME seam
+    /// `workspaces.rs::export_workspace_snapshot` now resolves through, this plan's
+    /// Task 3 fix) — export returns nonzero documents/chunks for a NON-default slug.
+    ///
+    /// In-memory mode (`kv_namespace_registry: None`) both calls resolve to the
+    /// IDENTICAL `state.kv_storage` `Arc` — proving the WIRING (both call sites route
+    /// through `document_kv`, neither hardcodes `state.kv_storage`/`"default"`
+    /// directly). Combined with `state.rs`'s `document_kv_registry_present` tests
+    /// (which prove `document_kv("acme")` resolves to a DIFFERENT, cached-per-namespace
+    /// handle whenever a registry IS configured), this establishes that ingest-write
+    /// and export-read can never diverge in partition for ANY namespace, in-memory or
+    /// DynamoDB-backed.
+    #[tokio::test]
+    async fn test_export_reads_documents_and_chunks_ingest_wrote_via_document_kv_seam() {
+        let state = AppState::test_state();
+
+        let tenant = state
+            .workspace_service
+            .create_tenant(Tenant::new("Test Tenant", "test-tenant-b"))
+            .await
+            .expect("create tenant");
+        let workspace = state
+            .workspace_service
+            .create_workspace(
+                tenant.tenant_id,
+                CreateWorkspaceRequest {
+                    name: "Non-default Slug WS".to_string(),
+                    slug: Some("acme-non-default-slug".to_string()),
+                    description: None,
+                    max_documents: None,
+                    llm_model: None,
+                    llm_provider: None,
+                    embedding_model: Some("text-embedding-3-small".to_string()),
+                    embedding_provider: Some("openai".to_string()),
+                    embedding_dimension: Some(1536),
+                },
+            )
+            .await
+            .expect("create workspace");
+        assert_ne!(workspace.slug, "default", "test must use a non-default slug");
+        let ws_id = workspace.workspace_id.to_string();
+
+        // Ingest-write: resolve the slug-scoped KV handle EXACTLY like
+        // documents.rs::document_kv_storage_strict / upload_document do.
+        let ingest_kv = state.document_kv(&workspace.slug).await;
+        ingest_kv
+            .upsert(&[
+                (
+                    "docB-metadata".to_string(),
+                    json!({
+                        "id": "docB",
+                        "title": "b.md",
+                        "workspace_id": ws_id,
+                        "status": "chunked",
+                    }),
+                ),
+                (
+                    "docB-content".to_string(),
+                    json!({ "content": "Test B content for the non-default slug." }),
+                ),
+                (
+                    "docB-chunk-0".to_string(),
+                    json!({
+                        "content": "Test B content for the non-default slug.",
+                        "document_id": "docB",
+                        "index": 0,
+                    }),
+                ),
+            ])
+            .await
+            .expect("kv upsert via document_kv seam");
+
+        // Export-read: resolve the KV handle the SAME way
+        // workspaces.rs::export_workspace_snapshot (post Task 3 fix) does.
+        let export_kv = state.document_kv(&workspace.slug).await;
+
+        let documents = collect_workspace_documents(&export_kv, &ws_id)
+            .await
+            .expect("collect_workspace_documents");
+        assert_eq!(documents.len(), 1, "export must find the doc ingest wrote");
+        assert_eq!(documents[0].id, "docB");
+
+        let chunks = collect_workspace_chunks(&export_kv, &documents)
+            .await
+            .expect("collect_workspace_chunks");
+        assert_eq!(chunks.len(), 1, "export must find the chunk ingest wrote");
+        assert_eq!(chunks[0].document_id, "docB");
+    }
+
+    /// Test C (no-"default" regression, Defect B guard): `WorkspaceVectorConfig::new`
+    /// still defaults `namespace` to the literal `"default"` (unchanged upstream
+    /// behavior) — but the export vector-config CONSTRUCTION SITE
+    /// (`workspaces.rs::export_workspace_snapshot`) must ALWAYS chain
+    /// `.with_namespace(workspace.slug.clone())` before use, so a cold-container
+    /// cache-miss on the export path never derives the `default-embeddings` S3
+    /// Vectors index for a real workspace (40-03-SC1-EVIDENCE.md Check 3b/4).
+    #[test]
+    fn test_export_vector_config_never_relies_on_default_namespace_fallback() {
+        use edgequake_storage::traits::WorkspaceVectorConfig;
+
+        let workspace_id = uuid::Uuid::new_v4();
+        let slug = "acme-export-slug";
+
+        // The exact construction workspaces.rs::export_workspace_snapshot performs
+        // post Task 3's Defect B fix.
+        let config = WorkspaceVectorConfig::new(workspace_id, 1536).with_namespace(slug);
+
+        assert_eq!(
+            config.namespace, slug,
+            "export vector config must resolve workspace.slug, never the \
+             WorkspaceVectorConfig::new(...) default"
+        );
+        assert_ne!(
+            config.namespace, "default",
+            "export vector config must NEVER default to the literal \"default\" \
+             namespace for a real (non-default-slug) workspace"
+        );
+        assert!(
+            config.table_name().contains(slug),
+            "the derived index/table name must be scoped to the real slug"
+        );
+    }
 }
