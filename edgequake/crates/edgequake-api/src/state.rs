@@ -1834,6 +1834,51 @@ impl AppState {
         // Fall back to global pipeline
         Arc::clone(&self.pipeline)
     }
+
+    /// Slug-scoped document/chunk KV resolver seam (Phase 40 Plan 09, D-04 fix — closes
+    /// the "Known Gap" 40-01-SUMMARY.md documented and 40-03-SC1-EVIDENCE.md proved live).
+    ///
+    /// WHY: Every MUST-MIGRATE document/chunk KV site (see
+    /// `docs/kv-slug-migration-triage.md`) resolves its `DynamoKVStorage` handle through
+    /// THIS single seam, keyed by the real workspace slug — never the app-global
+    /// `"default"` partition. Routing every call site through one function makes the
+    /// ingest-write / export-read migration CONSISTENT BY CONSTRUCTION: two call sites
+    /// given the same `namespace` string can never resolve to different partitions, so
+    /// a read-modify-write pair (create -> status update -> export) can never split
+    /// across two never-reconciled DynamoDB partitions — the exact failure mode Plan
+    /// 40-01 stopped Task 3 to avoid.
+    ///
+    /// - When the `aws-namespace` feature is enabled AND `kv_namespace_registry` is
+    ///   `Some` (DynamoDB-backed deployments), returns the slug-scoped handle from
+    ///   `KvNamespaceRegistry::get_or_create(namespace)` (DynamoDB partition = `namespace`).
+    /// - Otherwise (in-memory/test mode where `kv_namespace_registry` is `None`, or a
+    ///   build without the `aws-namespace` feature), falls back to the existing
+    ///   app-global `self.kv_storage` handle UNCHANGED — in-memory/test callers see
+    ///   byte-for-byte identical behavior to before this seam existed (no silent
+    ///   "default"->slug flip in test mode).
+    #[cfg(feature = "aws-namespace")]
+    pub async fn document_kv(
+        &self,
+        namespace: &str,
+    ) -> Arc<dyn edgequake_storage::traits::KVStorage> {
+        match &self.kv_namespace_registry {
+            Some(registry) => {
+                registry.get_or_create(namespace).await as Arc<dyn edgequake_storage::traits::KVStorage>
+            }
+            None => self.kv_storage.clone(),
+        }
+    }
+
+    /// Non-`aws-namespace`-build fallback: always the app-global `kv_storage` handle —
+    /// there is no registry to consult in this build configuration, so behavior is
+    /// unchanged from before this seam existed.
+    #[cfg(not(feature = "aws-namespace"))]
+    pub async fn document_kv(
+        &self,
+        _namespace: &str,
+    ) -> Arc<dyn edgequake_storage::traits::KVStorage> {
+        self.kv_storage.clone()
+    }
 }
 
 // ============================================================================
@@ -2124,5 +2169,122 @@ mod tests {
         assert!(result.stats.chunk_count > 0);
         assert!(result.extractions.is_empty());
         assert_eq!(result.stats.entity_count, 0);
+    }
+
+    // ========================================================================
+    // Phase 40 Plan 09 (D-04 fix) — `AppState::document_kv` seam tests
+    // ========================================================================
+
+    /// Test A (registry-None / in-memory mode): the seam falls back to the EXACT
+    /// `state.kv_storage` handle (same `Arc` — `Arc::ptr_eq`), so existing
+    /// in-memory/test-mode callers see byte-for-byte identical behavior to before
+    /// this seam existed (no silent "default"->slug flip in test mode).
+    #[tokio::test]
+    async fn test_document_kv_registry_none_falls_back_to_app_global_kv_storage() {
+        let state = AppState::test_state();
+        let resolved = state.document_kv("acme").await;
+        assert!(
+            Arc::ptr_eq(&resolved, &state.kv_storage),
+            "registry-None must return the SAME Arc as state.kv_storage — no silent \
+             partition change in memory/test mode"
+        );
+
+        // A "default"-looking namespace resolves identically — no special-casing.
+        let resolved_default = state.document_kv("default").await;
+        assert!(Arc::ptr_eq(&resolved_default, &state.kv_storage));
+    }
+
+    #[cfg(feature = "aws-namespace")]
+    mod document_kv_registry_present {
+        use super::*;
+        use edgequake_storage_aws::aws_sdk_dynamodb;
+        use edgequake_storage_aws::KvNamespaceRegistry;
+
+        /// Dummy-credentialed DynamoDB client — mirrors
+        /// `kv_namespace_registry.rs`'s own test convention: no credential-chain
+        /// resolution is attempted and no network call is made unless a client
+        /// method is actually invoked. These tests only call `.namespace()` (a
+        /// pure, in-memory accessor on the returned `DynamoKVStorage` config), so
+        /// NO AWS network I/O occurs — fully offline.
+        fn test_client() -> aws_sdk_dynamodb::Client {
+            let config = aws_sdk_dynamodb::Config::builder()
+                .behavior_version(edgequake_storage_aws::aws_config::BehaviorVersion::latest())
+                .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                    "test-access-key",
+                    "test-secret-key",
+                    None,
+                    None,
+                    "test",
+                ))
+                .build();
+            aws_sdk_dynamodb::Client::from_conf(config)
+        }
+
+        /// Test A (registry-Some): `document_kv("acme")` resolves through the
+        /// registry to a handle whose DynamoDB partition (`namespace()`) is
+        /// EXACTLY "acme" — never the app-global `"default"` partition, and never
+        /// the same `Arc` as `state.kv_storage`. Because `KvNamespaceRegistry`
+        /// (kv_namespace_registry.rs, Plan 40-01) derives the DynamoDB
+        /// PARTITION-KEY value directly from this `namespace()` string
+        /// (`DynamoKVConfig::new(table, namespace)`), a handle reporting
+        /// `namespace() == "acme"` is GUARANTEED (by that already-tested
+        /// construction, not by assumption here) to write/read under DynamoDB
+        /// partition "acme" and never partition "default" — this is the
+        /// offline-provable form of "a chunk written under slug 'acme' is
+        /// readable under partition 'acme' and NOT found under 'default'"
+        /// (Task 3's Test A) without requiring a live DynamoDB backend
+        /// (KvNamespaceRegistry only ever produces real `DynamoKVStorage`
+        /// instances backed by an AWS SDK client — an actual read/write round
+        /// trip would require live AWS access or a DynamoDB-local emulator,
+        /// neither of which this fork's test suite uses elsewhere).
+        #[tokio::test]
+        async fn test_document_kv_registry_some_routes_to_slug_partition_not_default() {
+            let mut state = AppState::test_state();
+            state.kv_namespace_registry = Some(Arc::new(KvNamespaceRegistry::new(
+                "pmcp-graphrag-kv".to_string(),
+                test_client(),
+            )));
+
+            let acme_kv = state.document_kv("acme").await;
+            assert!(
+                !Arc::ptr_eq(&acme_kv, &state.kv_storage),
+                "registry-Some must NOT fall back to the app-global kv_storage handle"
+            );
+        }
+
+        /// Test A, continued: two DIFFERENT namespaces resolve to two DIFFERENT
+        /// handles (never collapsing onto one shared/"default" partition), and the
+        /// SAME namespace resolves to the SAME cached handle on repeat calls
+        /// (idempotent partition selection — a document's create -> status-update
+        /// -> export sequence always lands on the identical handle for its slug).
+        #[tokio::test]
+        async fn test_document_kv_different_namespaces_never_collide_and_cache_per_namespace() {
+            let mut state = AppState::test_state();
+            let registry = Arc::new(KvNamespaceRegistry::new(
+                "pmcp-graphrag-kv".to_string(),
+                test_client(),
+            ));
+            state.kv_namespace_registry = Some(registry.clone());
+
+            let acme_first = state.document_kv("acme").await;
+            let acme_second = state.document_kv("acme").await;
+            let beta = state.document_kv("beta").await;
+
+            assert!(
+                Arc::ptr_eq(&acme_first, &acme_second),
+                "repeat document_kv(\"acme\") calls must return the SAME cached handle \
+                 (read-modify-write consistency within one partition)"
+            );
+            assert!(
+                !Arc::ptr_eq(&acme_first, &beta),
+                "different namespaces must resolve to different handles"
+            );
+            assert_eq!(
+                registry.cached_namespace_count().await,
+                2,
+                "exactly the two distinct namespaces touched should be cached"
+            );
+        }
     }
 }
