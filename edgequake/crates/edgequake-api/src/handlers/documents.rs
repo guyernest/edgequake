@@ -52,7 +52,7 @@ use crate::middleware::TenantContext;
 use crate::services::ContentHasher;
 use crate::state::AppState;
 use edgequake_core::MetricsTriggerType;
-use edgequake_storage::traits::VectorStorage;
+use edgequake_storage::traits::{KVStorage, VectorStorage};
 // OODA-04: ListPdfFilter is used in feature-gated code below (postgres feature)
 #[cfg(feature = "postgres")]
 use edgequake_storage::ListPdfFilter;
@@ -498,6 +498,92 @@ async fn get_workspace_vector_storage_with_fallback(
     }
 }
 
+/// Resolve the slug-scoped document/chunk KV handle for a workspace (Phase 40 Plan 09,
+/// D-04 fix — closes the 40-01 "Known Gap").
+///
+/// Mirrors [`get_workspace_vector_storage_strict`]'s workspace resolution EXACTLY (same
+/// `"default"`/empty-string well-known-UUID mapping, same memory-mode fallback), so the
+/// KV partition a document's metadata/content/chunk rows land in and the vector-storage
+/// namespace ALWAYS agree for a given `workspace_id` — the two can never diverge because
+/// they resolve the SAME workspace record's `slug` field.
+///
+/// Returns `state.kv_storage` (the app-global `"default"`-partition handle — IDENTICAL
+/// to calling `state.document_kv("default")` with no registry) in memory/test mode when
+/// the workspace can't be resolved. In production (non-memory storage mode), an
+/// unresolvable workspace is a hard error — never a silent fallback that could land a
+/// write in the wrong (or app-global) partition.
+pub(crate) async fn document_kv_storage_strict(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Arc<dyn KVStorage>, ApiError> {
+    let allow_fallback = state.storage_mode.is_memory();
+
+    // OODA-13 (mirrored): map the "default"/empty workspace_id to the well-known UUID,
+    // exactly like `get_workspace_vector_storage_strict` does for vector storage.
+    let effective_workspace_id = if workspace_id == "default" || workspace_id.is_empty() {
+        "00000000-0000-0000-0000-000000000003"
+    } else {
+        workspace_id
+    };
+
+    let workspace_uuid = match Uuid::parse_str(effective_workspace_id) {
+        Ok(uuid) => uuid,
+        Err(e) => {
+            if allow_fallback {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    error = %e,
+                    storage_mode = ?state.storage_mode,
+                    "document_kv_storage_strict: invalid workspace ID - using app-global KV \
+                     (allowed in memory/test mode)"
+                );
+                return Ok(state.kv_storage.clone());
+            }
+            return Err(ApiError::BadRequest(format!(
+                "Invalid workspace ID '{}': {}. Document KV access requires a valid workspace.",
+                workspace_id, e
+            )));
+        }
+    };
+
+    let workspace = match state.workspace_service.get_workspace(workspace_uuid).await {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            if allow_fallback {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    storage_mode = ?state.storage_mode,
+                    "document_kv_storage_strict: workspace not found - using app-global KV \
+                     (allowed in memory/test mode)"
+                );
+                return Ok(state.kv_storage.clone());
+            }
+            return Err(ApiError::NotFound(format!(
+                "Workspace '{}' not found. Cannot access document KV without a valid workspace.",
+                workspace_id
+            )));
+        }
+        Err(e) => {
+            if allow_fallback {
+                tracing::warn!(
+                    workspace_id = %workspace_id,
+                    error = %e,
+                    storage_mode = ?state.storage_mode,
+                    "document_kv_storage_strict: failed to lookup workspace - using app-global \
+                     KV (allowed in memory/test mode)"
+                );
+                return Ok(state.kv_storage.clone());
+            }
+            return Err(ApiError::Internal(format!(
+                "Failed to lookup workspace '{}': {}",
+                workspace_id, e
+            )));
+        }
+    };
+
+    Ok(state.document_kv(&workspace.slug).await)
+}
+
 // ============================================
 // OODA-08: Reusable Document Graph Cleanup
 // ============================================
@@ -727,6 +813,10 @@ async fn delete_document_for_reingestion(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<bool, ApiError> {
+    // Phase 40 Plan 09 (D-04 fix): resolve the SAME slug-scoped KV handle
+    // reprocess/upload/status-update use — read-modify-write on `{doc_id}-metadata`
+    // must stay on one partition across the whole document lifecycle.
+    let doc_kv = document_kv_storage_strict(state, workspace_id).await?;
     let metadata_key = format!("{}-metadata", document_id);
 
     // WHY: Atomic Status Transition (FIX-RACE-01)
@@ -752,8 +842,7 @@ async fn delete_document_for_reingestion(
     // - "deleting" → (another delete already in progress)
 
     // Try to transition from "failed" to "deleting"
-    let transitioned_from_failed = state
-        .kv_storage
+    let transitioned_from_failed = doc_kv
         .transition_if_status(&metadata_key, "failed", "deleting")
         .await
         .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
@@ -766,8 +855,7 @@ async fn delete_document_for_reingestion(
         );
     } else {
         // Try "completed" → "deleting"
-        let transitioned_from_completed = state
-            .kv_storage
+        let transitioned_from_completed = doc_kv
             .transition_if_status(&metadata_key, "completed", "deleting")
             .await
             .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
@@ -780,8 +868,7 @@ async fn delete_document_for_reingestion(
             );
         } else {
             // Try STATUS_CHUNKED ("chunked") → "deleting" (165.1-01 D-07)
-            let transitioned_from_chunked = state
-                .kv_storage
+            let transitioned_from_chunked = doc_kv
                 .transition_if_status(&metadata_key, STATUS_CHUNKED, "deleting")
                 .await
                 .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
@@ -794,8 +881,7 @@ async fn delete_document_for_reingestion(
                 );
             } else {
                 // Try "cancelled" → "deleting"
-                let transitioned_from_cancelled = state
-                    .kv_storage
+                let transitioned_from_cancelled = doc_kv
                     .transition_if_status(&metadata_key, "cancelled", "deleting")
                     .await
                     .map_err(|e| ApiError::Internal(format!("Failed to transition status: {}", e)))?;
@@ -842,7 +928,7 @@ async fn delete_document_for_reingestion(
     .await?;
 
     // Delete chunk embeddings from vector storage
-    let keys = state.kv_storage.keys().await?;
+    let keys = doc_kv.keys().await?;
     let chunk_prefix = format!("{}-chunk-", document_id);
     let chunk_ids: Vec<String> = keys
         .iter()
@@ -866,7 +952,7 @@ async fn delete_document_for_reingestion(
     keys_to_delete.push(format!("{}-content", document_id));
 
     // Delete all KV storage entries
-    state.kv_storage.delete(&keys_to_delete).await?;
+    doc_kv.delete(&keys_to_delete).await?;
 
     tracing::info!(
         document_id = %document_id,
@@ -939,6 +1025,10 @@ pub(crate) async fn reprocess_document_from_s3(
     document_id: &str,
     metadata: &serde_json::Value,
 ) -> Result<ReprocessOutcome, ApiError> {
+    // Phase 40 Plan 09 (D-04 fix): the SAME slug-scoped handle for the metadata
+    // get/upsert AND the chunk write below — a partial migration would split this
+    // document's metadata across two never-reconciled partitions.
+    let doc_kv = document_kv_storage_strict(state, workspace_id).await?;
     let metadata_key = format!("{}-metadata", document_id);
 
     // 1. Resolve the raw-doc S3 key from metadata (S3-first upload writes `raw_doc_key`).
@@ -979,14 +1069,14 @@ pub(crate) async fn reprocess_document_from_s3(
             "reprocess: failed to clean prior graph data, continuing"
         );
     }
-    let all_keys = state.kv_storage.keys().await?;
+    let all_keys = doc_kv.keys().await?;
     let chunk_prefix = format!("{}-chunk-", document_id);
     let chunk_keys: Vec<String> = all_keys
         .into_iter()
         .filter(|k| k.starts_with(&chunk_prefix))
         .collect();
     if !chunk_keys.is_empty() {
-        state.kv_storage.delete(&chunk_keys).await?;
+        doc_kv.delete(&chunk_keys).await?;
     }
 
     // 4. Bound concurrent LLM/embedding work (shared budget across upload + batch paths).
@@ -1016,8 +1106,7 @@ pub(crate) async fn reprocess_document_from_s3(
                      chunker yielded nothing)",
                     document_id
                 );
-                let mut fail_metadata = state
-                    .kv_storage
+                let mut fail_metadata = doc_kv
                     .get_by_id(&metadata_key)
                     .await?
                     .unwrap_or_else(|| metadata.clone());
@@ -1031,8 +1120,7 @@ pub(crate) async fn reprocess_document_from_s3(
                         serde_json::json!(Utc::now().to_rfc3339()),
                     );
                 }
-                state
-                    .kv_storage
+                doc_kv
                     .upsert(&[(metadata_key, fail_metadata)])
                     .await?;
                 return Err(ApiError::Internal(msg));
@@ -1058,10 +1146,9 @@ pub(crate) async fn reprocess_document_from_s3(
                     )
                 })
                 .collect();
-            if let Err(e) = state.kv_storage.upsert(&chunk_records).await {
+            if let Err(e) = doc_kv.upsert(&chunk_records).await {
                 let msg = format!("Failed to store chunks for {}: {}", document_id, e);
-                let mut fail_metadata = state
-                    .kv_storage
+                let mut fail_metadata = doc_kv
                     .get_by_id(&metadata_key)
                     .await?
                     .unwrap_or_else(|| metadata.clone());
@@ -1074,8 +1161,7 @@ pub(crate) async fn reprocess_document_from_s3(
                         serde_json::json!(Utc::now().to_rfc3339()),
                     );
                 }
-                state
-                    .kv_storage
+                doc_kv
                     .upsert(&[(metadata_key, fail_metadata)])
                     .await?;
                 return Err(ApiError::Internal(msg));
@@ -1133,8 +1219,7 @@ pub(crate) async fn reprocess_document_from_s3(
                 }
             }
 
-            let mut final_metadata = state
-                .kv_storage
+            let mut final_metadata = doc_kv
                 .get_by_id(&metadata_key)
                 .await?
                 .unwrap_or_else(|| metadata.clone());
@@ -1156,8 +1241,7 @@ pub(crate) async fn reprocess_document_from_s3(
                     serde_json::json!(Utc::now().to_rfc3339()),
                 );
             }
-            state
-                .kv_storage
+            doc_kv
                 .upsert(&[(metadata_key, final_metadata)])
                 .await?;
 
@@ -1169,8 +1253,7 @@ pub(crate) async fn reprocess_document_from_s3(
         }
         Err(e) => {
             // Honest failure: mark failed (NOT a false completed — the stub's lie).
-            let mut fail_metadata = state
-                .kv_storage
+            let mut fail_metadata = doc_kv
                 .get_by_id(&metadata_key)
                 .await?
                 .unwrap_or_else(|| metadata.clone());
@@ -1183,8 +1266,7 @@ pub(crate) async fn reprocess_document_from_s3(
                     serde_json::json!(Utc::now().to_rfc3339()),
                 );
             }
-            let _ = state
-                .kv_storage
+            let _ = doc_kv
                 .upsert(&[(metadata_key, fail_metadata)])
                 .await;
             Err(ApiError::Internal(format!(
@@ -1295,13 +1377,18 @@ pub async fn upload_document(
         .unwrap_or_else(|| "default".to_string());
     let tenant_id_for_storage = tenant_ctx.tenant_id.clone();
 
+    // Phase 40 Plan 09 (D-04 fix): resolve the slug-scoped KV handle ONCE — the dedup
+    // hash marker AND the document metadata this handler writes below must land in the
+    // SAME partition `get_document`/`delete_document`/etc. later read from.
+    let doc_kv = document_kv_storage_strict(&state, &workspace_id_for_storage).await?;
+
     // WHY-OODA81+84: Workspace-scoped duplicate detection
     // FIX-4: Duplicates now trigger re-ingestion instead of rejection
     // Same content in same workspace = re-ingest (delete old data, process new)
     // Same content in different workspace = allowed (multi-tenancy)
     let hash_key = ContentHasher::workspace_hash_key(&workspace_id_for_storage, &content_hash);
     debug!(hash_key = %hash_key, workspace_id = %workspace_id_for_storage, "Checking for workspace-scoped duplicate hash");
-    if let Some(existing_doc_id) = state.kv_storage.get_by_id(&hash_key).await? {
+    if let Some(existing_doc_id) = doc_kv.get_by_id(&hash_key).await? {
         debug!(existing_doc_id = ?existing_doc_id, "Found existing document for hash in workspace");
         if let Some(doc_id_str) = existing_doc_id.as_str() {
             // FIX-4: Try to delete old document data for re-ingestion
@@ -1355,8 +1442,7 @@ pub async fn upload_document(
 
     // Store hash mapping for deduplication (workspace-scoped)
     // WHY-OODA81+84: Must store before creating document to prevent race conditions
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(hash_key.clone(), serde_json::json!(document_id))])
         .await?;
     debug!(hash_key = %hash_key, document_id = %document_id, "Stored workspace-scoped hash mapping");
@@ -1416,8 +1502,7 @@ pub async fn upload_document(
     doc_metadata.insert("source_type".to_string(), serde_json::json!("markdown"));
     doc_metadata.insert("content_length".to_string(), serde_json::json!(request.content.len()));
     doc_metadata.insert("track_id".to_string(), serde_json::json!(track_id));
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(
             doc_metadata_key.clone(),
             serde_json::Value::Object(doc_metadata.clone()),
@@ -1437,8 +1522,7 @@ pub async fn upload_document(
     doc_metadata.insert("status".to_string(), serde_json::json!(gate_status));
     doc_metadata.insert("updated_at".to_string(), serde_json::json!(Utc::now().to_rfc3339()));
     let meta_val = serde_json::Value::Object(doc_metadata.clone());
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(doc_metadata_key, serde_json::Value::Object(doc_metadata))])
         .await?;
 
@@ -1533,7 +1617,13 @@ pub async fn list_documents(
         }));
     }
 
-    let keys = state.kv_storage.keys().await?;
+    // Phase 40 Plan 09 (D-04 fix): workspace_id is guaranteed `Some` past the guard
+    // above — resolve the slug-scoped KV handle so this list only ever scans the
+    // CALLER's own workspace partition (also closes a pre-existing cross-tenant scan).
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap()).await?;
+
+    let keys = doc_kv.keys().await?;
     debug!(key_count = keys.len(), "Total keys in KV storage");
     debug!(keys = ?keys, "All keys in KV storage");
 
@@ -1561,7 +1651,7 @@ pub async fn list_documents(
         metadata_keys_count = metadata_keys.len(),
         "Fetching metadata for keys"
     );
-    let metadata_values = state.kv_storage.get_by_ids(&metadata_keys).await?;
+    let metadata_values = doc_kv.get_by_ids(&metadata_keys).await?;
     debug!(
         metadata_values_count = metadata_values.len(),
         "Metadata values retrieved"
@@ -1897,11 +1987,18 @@ pub async fn get_document(
         "Getting document by ID with tenant context"
     );
 
+    // Phase 40 Plan 09 (D-04 fix): resolve the slug-scoped KV handle from tenant_ctx
+    // (optional header, "default" fallback — mirrors get_workspace_vector_storage_strict's
+    // established resolution) BEFORE the metadata lookup, so this reads the SAME
+    // partition upload_document/reprocess_document_from_s3 wrote under.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+
     // Fetch document metadata
     let metadata_key = format!("{}-metadata", document_id);
     debug!(metadata_key = %metadata_key, "Looking up metadata key");
-    let metadata_values = state
-        .kv_storage
+    let metadata_values = doc_kv
         .get_by_ids(std::slice::from_ref(&metadata_key))
         .await?;
     debug!(
@@ -1913,7 +2010,7 @@ pub async fn get_document(
     debug!(has_metadata = metadata.is_some(), "Metadata value present");
 
     // Check if document exists by metadata or chunks
-    let keys = state.kv_storage.keys().await?;
+    let keys = doc_kv.keys().await?;
     debug!(total_keys = keys.len(), "Total keys in storage");
     let matching_keys: Vec<_> = keys
         .iter()
@@ -1963,7 +2060,7 @@ pub async fn get_document(
 
     // Fetch document content
     let content_key = format!("{}-content", document_id);
-    let content_values = state.kv_storage.get_by_ids(&[content_key]).await?;
+    let content_values = doc_kv.get_by_ids(&[content_key]).await?;
     let content = content_values.into_iter().next().and_then(|v| {
         v.get("content")
             .and_then(|c| c.as_str())
@@ -2294,6 +2391,12 @@ async fn purge_document(
     metadata: &serde_json::Value,
     all_keys: &[String],
 ) -> Result<DocumentPurgeCounts, ApiError> {
+    // Phase 40 Plan 09 (D-04 fix): the SAME slug-scoped handle the caller's `all_keys`
+    // snapshot was taken from (purge_workspace_documents / delete_document) — deleting
+    // through a DIFFERENT partition than the one `all_keys` was read from would silently
+    // no-op every delete.
+    let doc_kv = document_kv_storage_strict(state, workspace_id).await?;
+
     // Local copy of the source-doc extraction helper (matches delete_document's semantics:
     // JSON `source_ids` array, falling back to pipe-separated `source_id`).
     fn extract_source_docs(
@@ -2423,7 +2526,7 @@ async fn purge_document(
         );
         keys_to_delete.push(hash_key);
     }
-    if let Err(e) = state.kv_storage.delete(&keys_to_delete).await {
+    if let Err(e) = doc_kv.delete(&keys_to_delete).await {
         tracing::warn!(document_id = %document_id, error = %e, "Failed to delete document KV rows");
     }
 
@@ -2458,7 +2561,10 @@ pub async fn purge_workspace_documents(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<WorkspacePurgeCounts, ApiError> {
-    let all_keys = state.kv_storage.keys().await?;
+    // Phase 40 Plan 09 (D-04 fix): scope the snapshot to THIS workspace's own partition
+    // (also closes a pre-existing cross-workspace-scan gap in the same stroke).
+    let doc_kv = document_kv_storage_strict(state, workspace_id).await?;
+    let all_keys = doc_kv.keys().await?;
     let metadata_keys: Vec<String> = all_keys
         .iter()
         .filter(|k| k.ends_with("-metadata"))
@@ -2471,7 +2577,7 @@ pub async fn purge_workspace_documents(
     for metadata_key in &metadata_keys {
         let document_id = metadata_key.trim_end_matches("-metadata").to_string();
 
-        let metadata = match state.kv_storage.get_by_id(metadata_key).await {
+        let metadata = match doc_kv.get_by_id(metadata_key).await {
             Ok(Some(m)) => m,
             _ => continue, // no metadata row → nothing to purge under this key
         };
@@ -2562,9 +2668,18 @@ pub async fn purge_workspace_documents(
 )]
 pub async fn delete_document(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
 ) -> ApiResult<Json<DeleteDocumentResponse>> {
-    let keys = state.kv_storage.keys().await?;
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): this endpoint previously had NO
+    // tenant scoping at all (any caller could delete ANY workspace's document by ID) —
+    // adding `tenant_ctx` closes that gap AND is required to select the right KV
+    // partition once document/chunk KV moves off the app-global "default" partition.
+    // "default" fallback preserves existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+    let keys = doc_kv.keys().await?;
 
     // Find chunks belonging to this document
     let chunk_prefix = format!("{}-chunk-", document_id);
@@ -2593,8 +2708,7 @@ pub async fn delete_document(
     // Phase 165-03: hold the full metadata value — purge_document reads the STORED hash
     // (content_hash/sha256) and raw_doc_key from it (no document_id==sha256 assumption).
     let metadata_value: serde_json::Value = if has_metadata {
-        state
-            .kv_storage
+        doc_kv
             .get_by_id(&metadata_key)
             .await
             .ok()
@@ -2859,9 +2973,16 @@ pub async fn delete_all_documents(
 )]
 pub async fn analyze_deletion_impact(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
 ) -> ApiResult<Json<DeletionImpactResponse>> {
-    let keys = state.kv_storage.keys().await?;
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): adds tenant scoping (previously
+    // absent) — required to select the right KV partition; "default" fallback preserves
+    // existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+    let keys = doc_kv.keys().await?;
 
     // Find chunks belonging to this document
     let chunk_prefix = format!("{}-chunk-", document_id);
@@ -3036,11 +3157,15 @@ pub async fn upload_file(
         .unwrap_or_else(|| "default".to_string());
     let tenant_id_for_storage = tenant_ctx.tenant_id.clone();
 
+    // Phase 40 Plan 09 (D-04 fix): resolve the slug-scoped KV handle ONCE — mirrors
+    // upload_document's identical seam.
+    let doc_kv = document_kv_storage_strict(&state, &workspace_id_for_storage).await?;
+
     // WHY-OODA81+83: Use ContentHasher for workspace-scoped hash key
     // FIX-4: Duplicates now trigger re-ingestion instead of rejection
     let hash_key = ContentHasher::workspace_hash_key(&workspace_id_for_storage, &content_hash);
     debug!(hash_key = %hash_key, workspace_id = %workspace_id_for_storage, "Checking for workspace-scoped duplicate hash");
-    if let Some(existing_doc_id) = state.kv_storage.get_by_id(&hash_key).await? {
+    if let Some(existing_doc_id) = doc_kv.get_by_id(&hash_key).await? {
         debug!(existing_doc_id = ?existing_doc_id, "Found existing document for hash in workspace");
         if let Some(doc_id_str) = existing_doc_id.as_str() {
             // FIX-4: Try to delete old document data for re-ingestion
@@ -3097,8 +3222,7 @@ pub async fn upload_file(
     let document_id = content_hash.clone();
 
     // Store hash mapping for deduplication (workspace-scoped)
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(hash_key, serde_json::json!(document_id))])
         .await?;
 
@@ -3163,8 +3287,7 @@ pub async fn upload_file(
     doc_metadata.insert("content_length".to_string(), serde_json::json!(text_content.len()));
     doc_metadata.insert("track_id".to_string(), serde_json::json!(track_id));
     doc_metadata.insert("custom_metadata".to_string(), serde_json::json!(metadata));
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(
             doc_metadata_key.clone(),
             serde_json::Value::Object(doc_metadata.clone()),
@@ -3183,8 +3306,7 @@ pub async fn upload_file(
     // (the row was just written above, so no KV read-back is needed).
     doc_metadata.insert("status".to_string(), serde_json::json!(gate_status));
     doc_metadata.insert("updated_at".to_string(), serde_json::json!(Utc::now().to_rfc3339()));
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(doc_metadata_key, serde_json::Value::Object(doc_metadata))])
         .await?;
 
@@ -3259,12 +3381,16 @@ async fn process_single_file(
     let (_extension, text_content, _mime_type) =
         validate_file(filename, content, state.config.max_document_size)?;
 
+    // Phase 40 Plan 09 (D-04 fix): dead code today (see doc comment above), migrated
+    // for consistency with the rest of the document/chunk KV surface.
+    let doc_kv = document_kv_storage_strict(state, workspace_id).await?;
+
     // WHY-OODA83: Use ContentHasher service for consistent hash computation (DRY)
     let content_hash = ContentHasher::hash_bytes(content);
 
     // WHY-OODA81+83: Use ContentHasher for workspace-scoped hash key
     let hash_key = ContentHasher::workspace_hash_key(workspace_id, &content_hash);
-    if let Some(existing) = state.kv_storage.get_by_id(&hash_key).await? {
+    if let Some(existing) = doc_kv.get_by_id(&hash_key).await? {
         if let Some(doc_id) = existing.as_str() {
             return Ok((doc_id.to_string(), true));
         }
@@ -3274,8 +3400,7 @@ async fn process_single_file(
     let document_id = Uuid::new_v4().to_string();
 
     // Store hash mapping
-    state
-        .kv_storage
+    doc_kv
         .upsert(&[(hash_key, serde_json::json!(document_id))])
         .await?;
 
@@ -3312,7 +3437,7 @@ async fn process_single_file(
         })
         .collect();
 
-    state.kv_storage.upsert(&chunks).await?;
+    doc_kv.upsert(&chunks).await?;
 
     // Store chunk embeddings in vector storage for semantic search
     // Note: Batch upload uses default vector storage since there's no workspace context.
@@ -3358,9 +3483,16 @@ async fn process_single_file(
 )]
 pub async fn get_track_status(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(track_id): axum::extract::Path<String>,
 ) -> ApiResult<Json<TrackStatusResponse>> {
-    let keys = state.kv_storage.keys().await?;
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): adds tenant scoping (previously
+    // absent) — required to select the right KV partition; "default" fallback preserves
+    // existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+    let keys = doc_kv.keys().await?;
 
     // Find all metadata keys
     let metadata_keys: Vec<String> = keys
@@ -3370,7 +3502,7 @@ pub async fn get_track_status(
         .collect();
 
     // Fetch all metadata
-    let metadata_values = state.kv_storage.get_by_ids(&metadata_keys).await?;
+    let metadata_values = doc_kv.get_by_ids(&metadata_keys).await?;
 
     // Group chunks by document
     let mut doc_chunks: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -3551,6 +3683,14 @@ pub async fn scan_directory(
         tenant_ctx.tenant_id, tenant_ctx.workspace_id
     );
 
+    // Phase 40 Plan 09 (D-04 fix): resolve the slug-scoped KV handle ONCE, from the
+    // SAME tenant_ctx.workspace_id fallback used below for the async task's workspace_id.
+    let doc_kv = document_kv_storage_strict(
+        &state,
+        tenant_ctx.workspace_id.as_deref().unwrap_or("default"),
+    )
+    .await?;
+
     // SECURITY (OODA-248): Validate path against allowed directories.
     // WHY: Prevents directory traversal attacks (e.g., ../../../etc/passwd).
     let validated_path =
@@ -3665,8 +3805,7 @@ pub async fn scan_directory(
             "created_at": Utc::now().to_rfc3339(),
             "status": "pending",
         });
-        state
-            .kv_storage
+        doc_kv
             .upsert(&[(doc_metadata_key, doc_metadata)])
             .await?;
 
@@ -3675,8 +3814,7 @@ pub async fn scan_directory(
         let doc_content = serde_json::json!({
             "content": content,
         });
-        state
-            .kv_storage
+        doc_kv
             .upsert(&[(doc_content_key, doc_content)])
             .await?;
 
@@ -3821,8 +3959,16 @@ pub async fn reprocess_failed(
         &Uuid::new_v4().to_string()[..8]
     );
 
+    // Phase 40 Plan 09 (D-04 fix): scope the scan to the caller's own workspace
+    // partition (also closes a pre-existing cross-tenant scan in the same stroke).
+    let doc_kv = document_kv_storage_strict(
+        &state,
+        tenant_ctx.workspace_id.as_deref().unwrap_or("default"),
+    )
+    .await?;
+
     // Get all metadata keys
-    let all_keys: Vec<String> = state.kv_storage.keys().await?;
+    let all_keys: Vec<String> = doc_kv.keys().await?;
 
     let mut docs_to_reprocess = Vec::new();
     let mut requeued_ids = Vec::new();
@@ -3833,7 +3979,7 @@ pub async fn reprocess_failed(
             break;
         }
 
-        if let Some(value) = state.kv_storage.get_by_id(key).await? {
+        if let Some(value) = doc_kv.get_by_id(key).await? {
             if let Some(obj) = value.as_object() {
                 let status = obj.get("status").and_then(|v| v.as_str());
                 let doc_track_id = obj.get("track_id").and_then(|v| v.as_str());
@@ -3911,11 +4057,11 @@ pub async fn reprocess_failed(
         }
         // Get document content
         let content_key = format!("{}-content", doc_id);
-        if let Some(content_value) = state.kv_storage.get_by_id(&content_key).await? {
+        if let Some(content_value) = doc_kv.get_by_id(&content_key).await? {
             if let Some(content) = content_value.get("content").and_then(|v| v.as_str()) {
                 // Update status to pending
                 let metadata_key = format!("{}-metadata", doc_id);
-                if let Some(mut metadata) = state.kv_storage.get_by_id(&metadata_key).await? {
+                if let Some(mut metadata) = doc_kv.get_by_id(&metadata_key).await? {
                     if let Some(obj) = metadata.as_object_mut() {
                         obj.insert("status".to_string(), serde_json::json!("pending"));
                         obj.insert("track_id".to_string(), serde_json::json!(new_track_id));
@@ -3924,7 +4070,7 @@ pub async fn reprocess_failed(
                             serde_json::json!(Utc::now().to_rfc3339()),
                         );
 
-                        state.kv_storage.upsert(&[(metadata_key, metadata)]).await?;
+                        doc_kv.upsert(&[(metadata_key, metadata)]).await?;
                     }
                 }
 
@@ -4032,8 +4178,16 @@ pub async fn recover_stuck(
     let threshold = Duration::minutes(request.stuck_threshold_minutes as i64);
     let cutoff_time = Utc::now() - threshold;
 
+    // Phase 40 Plan 09 (D-04 fix): scope the scan to the caller's own workspace
+    // partition (also closes a pre-existing cross-tenant scan in the same stroke).
+    let doc_kv = document_kv_storage_strict(
+        &state,
+        tenant_ctx.workspace_id.as_deref().unwrap_or("default"),
+    )
+    .await?;
+
     // Get all metadata keys
-    let all_keys: Vec<String> = state.kv_storage.keys().await?;
+    let all_keys: Vec<String> = doc_kv.keys().await?;
 
     let mut stuck_docs = Vec::new();
     let mut requeued_ids = Vec::new();
@@ -4045,7 +4199,7 @@ pub async fn recover_stuck(
             break;
         }
 
-        if let Some(value) = state.kv_storage.get_by_id(key).await? {
+        if let Some(value) = doc_kv.get_by_id(key).await? {
             if let Some(obj) = value.as_object() {
                 let status = obj.get("status").and_then(|v| v.as_str());
                 let doc_id = obj.get("id").and_then(|v| v.as_str());
@@ -4114,11 +4268,11 @@ pub async fn recover_stuck(
 
         // Get document content
         let content_key = format!("{}-content", doc_id);
-        if let Some(content_value) = state.kv_storage.get_by_id(&content_key).await? {
+        if let Some(content_value) = doc_kv.get_by_id(&content_key).await? {
             if let Some(content) = content_value.get("content").and_then(|v| v.as_str()) {
                 // Update status back to pending
                 let metadata_key = format!("{}-metadata", doc_id);
-                if let Some(mut metadata) = state.kv_storage.get_by_id(&metadata_key).await? {
+                if let Some(mut metadata) = doc_kv.get_by_id(&metadata_key).await? {
                     if let Some(obj) = metadata.as_object_mut() {
                         obj.insert("status".to_string(), serde_json::json!("pending"));
                         obj.insert("track_id".to_string(), serde_json::json!(new_track_id));
@@ -4131,7 +4285,7 @@ pub async fn recover_stuck(
                             serde_json::json!("stuck_in_processing"),
                         );
 
-                        state.kv_storage.upsert(&[(metadata_key, metadata)]).await?;
+                        doc_kv.upsert(&[(metadata_key, metadata)]).await?;
                     }
                 }
 
@@ -4234,6 +4388,7 @@ pub async fn recover_stuck(
 )]
 pub async fn retry_failed_chunks(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
     Json(request): Json<RetryChunksRequest>,
 ) -> ApiResult<Json<RetryChunksResponse>> {
@@ -4242,9 +4397,16 @@ pub async fn retry_failed_chunks(
         document_id, request.chunk_indices, request.force
     );
 
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): adds tenant scoping (previously
+    // absent) — required to select the right KV partition; "default" fallback preserves
+    // existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+
     // Verify document exists
     let metadata_key = format!("{}-metadata", document_id);
-    let doc_exists = state.kv_storage.get_by_id(&metadata_key).await?.is_some();
+    let doc_exists = doc_kv.get_by_id(&metadata_key).await?.is_some();
 
     if !doc_exists {
         return Err(ApiError::NotFound(format!(
@@ -4303,13 +4465,21 @@ pub async fn retry_failed_chunks(
 )]
 pub async fn list_failed_chunks(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
 ) -> ApiResult<Json<ListFailedChunksResponse>> {
     debug!("list_failed_chunks called for document: {}", document_id);
 
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): adds tenant scoping (previously
+    // absent) — required to select the right KV partition; "default" fallback preserves
+    // existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+
     // Verify document exists
     let metadata_key = format!("{}-metadata", document_id);
-    let metadata = state.kv_storage.get_by_id(&metadata_key).await?;
+    let metadata = doc_kv.get_by_id(&metadata_key).await?;
 
     if metadata.is_none() {
         return Err(ApiError::NotFound(format!(
@@ -4365,21 +4535,33 @@ pub async fn list_failed_chunks(
 )]
 pub async fn update_document(
     State(state): State<AppState>,
+    tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
     Json(request): Json<UpdateDocumentRequest>,
 ) -> ApiResult<Json<UpdateDocumentResponse>> {
     debug!("update_document called for: {}", document_id);
 
+    // Phase 40 Plan 09 (D-04 fix, Rule-2 deviation): adds tenant scoping (previously
+    // absent) — resolved BEFORE the metadata lookup below (a slug-partitioned KV store
+    // can't discover which partition a document lives in from document_id alone).
+    // "default" fallback preserves existing behavior for callers that omit the header.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+
     let metadata_key = format!("{}-metadata", document_id);
     let content_key = format!("{}-content", document_id);
 
     // Step 1: Verify document exists
-    let metadata = state
-        .kv_storage
+    let metadata = doc_kv
         .get_by_id(&metadata_key)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Document {} not found", document_id)))?;
 
+    // workspace_id (from the document's OWN metadata field) is kept for
+    // get_workspace_vector_storage_strict/create_workspace_pipeline below — a SEPARATE
+    // concern from the KV partition (doc_kv, resolved from tenant_ctx above); this
+    // preserves this handler's existing vector/pipeline resolution behavior unchanged.
     let workspace_id = metadata
         .get("workspace_id")
         .and_then(|v| v.as_str())
@@ -4388,8 +4570,7 @@ pub async fn update_document(
 
     // Step 2: Atomic status transition to prevent races
     // Try completed -> re_ingesting
-    let transitioned = state
-        .kv_storage
+    let transitioned = doc_kv
         .transition_if_status(&metadata_key, "completed", "re_ingesting")
         .await
         .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
@@ -4398,16 +4579,14 @@ pub async fn update_document(
         // Try STATUS_CHUNKED ("chunked") -> re_ingesting (165.1-01 D-07: the pipeline's own
         // terminal success status — without this arm, a chunk+embedded doc could never be
         // re-ingested via this handler).
-        let transitioned_from_chunked = state
-            .kv_storage
+        let transitioned_from_chunked = doc_kv
             .transition_if_status(&metadata_key, STATUS_CHUNKED, "re_ingesting")
             .await
             .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
 
         if !transitioned_from_chunked {
             // Try failed -> re_ingesting
-            let transitioned_from_failed = state
-                .kv_storage
+            let transitioned_from_failed = doc_kv
                 .transition_if_status(&metadata_key, "failed", "re_ingesting")
                 .await
                 .map_err(|e| ApiError::Internal(format!("Status transition failed: {}", e)))?;
@@ -4447,21 +4626,20 @@ pub async fn update_document(
     }
 
     // Clean old chunks from KV
-    let keys = state.kv_storage.keys().await?;
+    let keys = doc_kv.keys().await?;
     let chunk_prefix = format!("{}-chunk-", document_id);
     let chunk_keys: Vec<String> = keys
         .into_iter()
         .filter(|k| k.starts_with(&chunk_prefix))
         .collect();
     if !chunk_keys.is_empty() {
-        state.kv_storage.delete(&chunk_keys).await?;
+        doc_kv.delete(&chunk_keys).await?;
     }
 
     // Step 4: Update content if provided
     let content = if let Some(new_content) = request.content {
         // Update stored content
-        let _ = state
-            .kv_storage
+        let _ = doc_kv
             .upsert(&[(content_key.clone(), serde_json::json!(new_content))])
             .await;
 
@@ -4489,16 +4667,14 @@ pub async fn update_document(
                 serde_json::json!(Utc::now().to_rfc3339()),
             );
         }
-        let _ = state
-            .kv_storage
+        let _ = doc_kv
             .upsert(&[(metadata_key.clone(), updated_metadata)])
             .await;
 
         new_content
     } else {
         // Re-ingest existing content
-        let existing_content = state
-            .kv_storage
+        let existing_content = doc_kv
             .get_by_id(&content_key)
             .await?
             .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -4518,8 +4694,7 @@ pub async fn update_document(
                 serde_json::json!(Utc::now().to_rfc3339()),
             );
         }
-        let _ = state
-            .kv_storage
+        let _ = doc_kv
             .upsert(&[(metadata_key.clone(), updated_metadata)])
             .await;
 
@@ -4541,8 +4716,7 @@ pub async fn update_document(
             // 165.1-01 (D-07): update metadata to the honest "chunked" status — extraction
             // moved to the agent tier, so 0 entities/relationships here is expected, not a
             // failure. "completed" is reserved for the store_extractions write-back path.
-            let mut final_metadata = state
-                .kv_storage
+            let mut final_metadata = doc_kv
                 .get_by_id(&metadata_key)
                 .await?
                 .unwrap_or(serde_json::json!({}));
@@ -4563,8 +4737,7 @@ pub async fn update_document(
                     serde_json::json!(Utc::now().to_rfc3339()),
                 );
             }
-            let _ = state
-                .kv_storage
+            let _ = doc_kv
                 .upsert(&[(metadata_key, final_metadata)])
                 .await;
 
@@ -4582,8 +4755,7 @@ pub async fn update_document(
         }
         Err(e) => {
             // Mark as failed
-            let mut fail_metadata = state
-                .kv_storage
+            let mut fail_metadata = doc_kv
                 .get_by_id(&metadata_key)
                 .await?
                 .unwrap_or(serde_json::json!({}));
@@ -4596,8 +4768,7 @@ pub async fn update_document(
                     serde_json::json!(Utc::now().to_rfc3339()),
                 );
             }
-            let _ = state
-                .kv_storage
+            let _ = doc_kv
                 .upsert(&[(metadata_key, fail_metadata)])
                 .await;
 
@@ -4863,11 +5034,16 @@ pub async fn resume_document(
     tenant_ctx: TenantContext,
     axum::extract::Path(document_id): axum::extract::Path<String>,
 ) -> ApiResult<(StatusCode, Json<ResumeDocumentResponse>)> {
+    // Phase 40 Plan 09 (D-04 fix): resolve the slug-scoped KV handle from tenant_ctx
+    // BEFORE the metadata lookup below — mirrors get_document's identical seam.
+    let doc_kv =
+        document_kv_storage_strict(&state, tenant_ctx.workspace_id.as_deref().unwrap_or("default"))
+            .await?;
+
     let metadata_key = format!("{}-metadata", document_id);
 
     // Load document metadata.
-    let raw_meta = state
-        .kv_storage
+    let raw_meta = doc_kv
         .get_by_ids(std::slice::from_ref(&metadata_key))
         .await?
         .into_iter()
@@ -4984,8 +5160,7 @@ pub async fn resume_document(
         }
         ResumeAction::AdvanceToExtracting => {
             // CAS: only advance if status is still awaiting_schema (prevents double-advance, R3/R9).
-            let advanced = state
-                .kv_storage
+            let advanced = doc_kv
                 .transition_if_status(&metadata_key, "awaiting_schema", "extracting")
                 .await
                 .map_err(|e| {
@@ -5129,13 +5304,17 @@ pub async fn get_document_chunks(
         .ok_or_else(|| ApiError::NotFound(format!("Workspace {workspace_id} not found")))?;
     let workspace_id_str = workspace.workspace_id.to_string();
 
+    // Phase 40 Plan 09 (D-04 fix): the workspace record is already resolved above —
+    // use its slug directly (no need to re-resolve via document_kv_storage_strict).
+    let doc_kv = state.document_kv(&workspace.slug).await;
+
     // Verify the document exists — via metadata OR persisted chunk keys (mirrors
     // get_document's dual existence check: a doc must have either metadata or chunks).
     let metadata_key = format!("{document_id}-metadata");
-    let metadata = state.kv_storage.get_by_id(&metadata_key).await?;
+    let metadata = doc_kv.get_by_id(&metadata_key).await?;
 
     let chunk_prefix = format!("{document_id}-chunk-");
-    let all_keys = state.kv_storage.keys().await?;
+    let all_keys = doc_kv.keys().await?;
     let mut chunk_keys: Vec<String> = all_keys
         .into_iter()
         .filter(|k| k.starts_with(&chunk_prefix))
@@ -5182,7 +5361,7 @@ pub async fn get_document_chunks(
     if !page_keys.is_empty() {
         // Read directly from the SAME storage the chunk+embed pipeline wrote — never re-chunk
         // the raw document.
-        let records = state.kv_storage.get_by_ids(&page_keys).await?;
+        let records = doc_kv.get_by_ids(&page_keys).await?;
         for record in records {
             let text = record
                 .get("content")
@@ -5206,7 +5385,6 @@ pub async fn get_document_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edgequake_storage::traits::KVStorage;
 
     #[test]
     fn test_upload_request_validation() {

@@ -271,10 +271,17 @@ pub(crate) async fn store_extractions_core(
     let workspace_id_str = workspace.workspace_id.to_string();
     let tenant_id_str = workspace.tenant_id.to_string();
 
+    // Phase 40 Plan 09 (D-04 fix — closes the 40-01 "Known Gap"): resolve the KV handle
+    // from the AUTHORITATIVE `workspace.slug` (never the caller-supplied `req.namespace`,
+    // which is NOT guaranteed to equal the workspace's slug) — this is the SAME slug
+    // `upload_document`/`reprocess_document_from_s3` (documents.rs) resolved when they
+    // created/updated this document's `{document_id}-metadata` row, so the read below
+    // and the status-transition write further down land in the SAME partition.
+    let doc_kv = state.document_kv(&workspace.slug).await;
+
     // 1. Verify the document exists BEFORE any embed/graph work (fail fast, no wasted spend).
     let metadata_key = format!("{document_id}-metadata");
-    let mut metadata = state
-        .kv_storage
+    let mut metadata = doc_kv
         .get_by_id(&metadata_key)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Document {document_id} not found")))?;
@@ -400,7 +407,7 @@ pub(crate) async fn store_extractions_core(
         obj.remove("error_message");
         obj.insert("updated_at".to_string(), json!(now));
     }
-    state.kv_storage.upsert(&[(metadata_key, metadata)]).await?;
+    doc_kv.upsert(&[(metadata_key, metadata)]).await?;
 
     info!(
         document_id = %document_id,
@@ -575,6 +582,10 @@ pub(crate) async fn rehydrate_extractions(
     let tenant_id_str = workspace.tenant_id.to_string();
     let prefix = format!("extractions/{tenant_id_str}/{workspace_id_str}/");
 
+    // Phase 40 Plan 09 (D-04 fix): resolve the SAME slug-scoped KV handle
+    // store_extractions_core reads/writes `{doc_id}-metadata` through.
+    let doc_kv = state.document_kv(&workspace.slug).await;
+
     let objects = state.raw_docs.list_raw_docs(&prefix).await.map_err(|e| {
         ApiError::Internal(format!(
             "rehydrate_extractions: failed to list event log under '{prefix}': {e}"
@@ -602,7 +613,7 @@ pub(crate) async fn rehydrate_extractions(
         // falls back to the raw document_id rather than hard-erroring the whole replay
         // over one document's metadata gap (mirrors collect_workspace_documents).
         let metadata_key = format!("{}-metadata", record.document_id);
-        let doc_title = match state.kv_storage.get_by_id(&metadata_key).await {
+        let doc_title = match doc_kv.get_by_id(&metadata_key).await {
             Ok(Some(metadata)) => metadata
                 .get("title")
                 .and_then(|v| v.as_str())
