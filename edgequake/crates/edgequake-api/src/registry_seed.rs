@@ -145,6 +145,14 @@ pub fn build_seed_item(
 
     let mut item = HashMap::new();
     item.insert("id".to_string(), AttributeValue::S(seed_id(slug)));
+    // `name` is REQUIRED (`String!`) on the McpServer GraphQL type. A raw PutItem
+    // that omits it produces a row the admin dashboard's `listMcpServers` query
+    // rejects with a `FieldUndefined`/non-null-violation, breaking the whole list
+    // for a seeded-but-never-deployed workspace (a probe workspace, or any workspace
+    // created before its instance is deployed). Seed it = the row id (`<slug>-query`),
+    // matching what the deploy-upsert's `[server].name` sets so there is no churn on
+    // deploy. (Phase 40 follow-up: nameless-seed dashboard break.)
+    item.insert("name".to_string(), AttributeValue::S(seed_id(slug)));
     item.insert(
         "organizationId".to_string(),
         AttributeValue::S(organization_id.to_string()),
@@ -316,6 +324,9 @@ mod tests {
             build_seed_item("acme", "org-123", "text-embedding-3-small", None).unwrap();
 
         assert_eq!(item.get("id").unwrap().as_s().unwrap(), "acme-query");
+        // `name` (String! on McpServer) MUST be present + non-empty so the admin
+        // dashboard's listMcpServers does not break on a seeded-but-never-deployed row.
+        assert_eq!(item.get("name").unwrap().as_s().unwrap(), "acme-query");
         assert_eq!(
             item.get("organizationId").unwrap().as_s().unwrap(),
             "org-123"
