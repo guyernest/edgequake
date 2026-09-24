@@ -4988,6 +4988,86 @@ pub async fn list_raw_docs(
     Ok(Json(summaries))
 }
 
+/// Response from `DELETE /documents/raw` (55.1-06, D-13/D-14).
+///
+/// Reports how many raw-doc objects were removed under the swept, server-derived prefix
+/// so the admin delete dialog can state a count. An empty prefix is a success with
+/// `deleted_count: 0`, not a 404 — the instance may legitimately have uploaded nothing.
+#[derive(Debug, Clone, serde::Serialize, Default)]
+pub struct DeleteRawDocsPrefixResponse {
+    /// Number of raw-doc objects deleted from the swept prefix.
+    pub deleted_count: usize,
+    /// Namespace that was swept (echoed back for the caller's confirmation UI).
+    pub namespace: String,
+}
+
+/// `DELETE /api/v1/documents/raw` — sweep every raw-doc object under one instance's
+/// server-derived S3 prefix (55.1-06, D-13/D-14, T-55.1-03).
+///
+/// Resolves the namespace and the workspace exactly the way [`list_raw_docs`] does — from
+/// the query string and the tenant/workspace context, never from a body field naming a
+/// bucket or prefix. This is the FIRST leaf D-14's ordering calls for (S3 prefix -> the
+/// edgequake workspace cascade -> the `ServerConfig` row); the admin frontend calls this
+/// BEFORE `DELETE /api/v1/workspaces/{id}`. It does not touch `delete_workspace` or
+/// anything else in `workspaces.rs` — the sweep is additive, not spliced into that
+/// handler's internal ordering (55.1-RESEARCH.md Common Pitfalls #4).
+///
+/// An empty prefix is a success with `deleted_count: 0`, not a 404 — the admin may be
+/// deleting an instance that legitimately never had an upload.
+///
+/// Query params:
+/// - `namespace` (required): the namespace to sweep.
+pub async fn delete_raw_docs_prefix(
+    State(state): State<AppState>,
+    tenant_ctx: TenantContext,
+    Query(params): Query<ListRawDocsParams>,
+) -> ApiResult<Json<DeleteRawDocsPrefixResponse>> {
+    let namespace = params.namespace.unwrap_or_default();
+    if namespace.is_empty() {
+        return Err(ApiError::BadRequest(
+            "namespace query parameter is required".to_string(),
+        ));
+    }
+
+    // Validate namespace segment up front, mirroring list_raw_docs (T-143-17 precedent,
+    // T-55.1-03/T-55.1-20) — a malformed or traversing segment returns a 4xx naming it.
+    edgequake_storage_aws::RawDocsStorage::validate_segment("namespace", &namespace)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+
+    // Resolve tenant/workspace exactly the way list_raw_docs does (server-injected
+    // context, never client-supplied — T-55.1-03).
+    let workspace_id = tenant_ctx
+        .workspace_id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let tenant_id = tenant_ctx
+        .tenant_id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
+    debug!(
+        tenant_id = %tenant_id,
+        workspace_id = %workspace_id,
+        namespace = %namespace,
+        "Sweeping raw docs prefix"
+    );
+
+    // delete_prefix re-validates every segment itself before issuing any list/delete call
+    // (T-55.1-03/T-55.1-04/T-55.1-20) — no bucket, prefix, key or key list is accepted
+    // here or passed through to it. By this point namespace validation already passed
+    // above, so any error surfaced here is a genuine storage failure.
+    let outcome = state
+        .raw_docs
+        .delete_prefix(&tenant_id, &workspace_id, &namespace)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Failed to sweep raw docs prefix: {}", e)))?;
+
+    Ok(Json(DeleteRawDocsPrefixResponse {
+        deleted_count: outcome.deleted_count,
+        namespace,
+    }))
+}
+
 // ============================================================================
 // Phase 33 — POST /documents/{id}/resume (INGEST-RESUME, R3, R5)
 // ============================================================================
