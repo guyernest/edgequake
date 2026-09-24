@@ -544,6 +544,46 @@ impl RawDocsStorage {
 
         Ok(objects)
     }
+
+    /// Delete every raw document under one server-derived prefix (D-13/D-14, 55.1-06).
+    ///
+    /// Takes ONLY the identifying segments `build_key`/`mint_presigned_put` already take —
+    /// never a bucket, never a prefix string, never a caller-supplied key or key list
+    /// (T-55.1-03). The prefix is derived with the SAME `{tenant}/{workspace}/{namespace}/`
+    /// layout `build_key` uses, so there is exactly one prefix-derivation rule in this crate.
+    ///
+    /// Every segment is validated with [`Self::validate_segment`] BEFORE any list or delete
+    /// call is issued, so a malformed or traversing segment can never widen the prefix
+    /// (T-55.1-04, T-55.1-20). The blast radius is exactly "what the scoped list returned":
+    /// no key is constructed, nothing outside the derived prefix is touched, and the delete
+    /// set is never accepted from a caller.
+    ///
+    /// RED-phase note (55.1-06 Task 2): this is currently a stub — see the GREEN commit for
+    /// the real implementation.
+    ///
+    /// Idempotent: sweeping an already-empty prefix succeeds with a zero count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AwsStorageError::S3Error` when any segment fails validation, or on any
+    /// underlying list/delete error.
+    pub async fn delete_prefix(
+        &self,
+        _tenant: &str,
+        _workspace: &str,
+        _namespace: &str,
+    ) -> Result<DeletePrefixOutcome, AwsStorageError> {
+        unimplemented!("delete_prefix: RED phase stub (55.1-06 Task 2) — GREEN not yet implemented")
+    }
+}
+
+/// Outcome of a [`RawDocsStorage::delete_prefix`] sweep.
+#[derive(Debug, Clone, Default)]
+pub struct DeletePrefixOutcome {
+    /// Number of objects deleted from the swept prefix.
+    pub deleted_count: usize,
+    /// The full list of S3 keys that were deleted.
+    pub deleted_keys: Vec<String>,
 }
 
 // ============================================================================
@@ -741,5 +781,109 @@ mod tests {
         ]);
         let objects = reader.list_raw_docs("").await.unwrap();
         assert_eq!(objects.len(), 2);
+    }
+
+    // ---------------------------------------------------------------------------
+    // delete_prefix — 55.1-06 Task 2 (RawDocsStorage::delete_prefix)
+    //
+    // Drives the in-memory double (RawDocsStorage::new(String::new())). No AWS calls,
+    // no credentials. Proves the sweep's blast radius: every deleted key begins with the
+    // swept prefix, a sibling prefix survives untouched, an empty prefix is a success with
+    // a zero count, a malformed/traversing segment is rejected before any list or delete
+    // call, and a repeated sweep is idempotent.
+    // ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn delete_prefix_deletes_only_the_swept_prefix_and_leaves_sibling_untouched() {
+        let storage = RawDocsStorage::new(String::new()).await;
+        storage
+            .put_bytes("t1/w1/ns-a/sha1/doc-a1.txt", b"a1".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        storage
+            .put_bytes("t1/w1/ns-a/sha2/doc-a2.txt", b"a2".to_vec(), "text/plain")
+            .await
+            .unwrap();
+        storage
+            .put_bytes("t1/w1/ns-b/sha3/doc-b1.txt", b"b1".to_vec(), "text/plain")
+            .await
+            .unwrap();
+
+        let outcome = storage.delete_prefix("t1", "w1", "ns-a").await.unwrap();
+
+        assert_eq!(outcome.deleted_count, 2, "only the two ns-a objects were deleted");
+        assert_eq!(outcome.deleted_keys.len(), 2);
+        // Assert over the FULL returned key list, not a sample (must_haves truth).
+        for key in &outcome.deleted_keys {
+            assert!(
+                key.starts_with("t1/w1/ns-a/"),
+                "deleted key '{key}' does not start with the swept prefix"
+            );
+        }
+
+        let remaining_a = storage.list_raw_docs("t1/w1/ns-a/").await.unwrap();
+        assert!(remaining_a.is_empty(), "swept prefix must be empty afterwards");
+
+        let remaining_b = storage.list_raw_docs("t1/w1/ns-b/").await.unwrap();
+        assert_eq!(remaining_b.len(), 1, "sibling prefix objects must survive the sweep");
+        assert_eq!(remaining_b[0].key, "t1/w1/ns-b/sha3/doc-b1.txt");
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_on_empty_prefix_succeeds_with_zero_count() {
+        let storage = RawDocsStorage::new(String::new()).await;
+        let outcome = storage.delete_prefix("t1", "w1", "ns-empty").await.unwrap();
+        assert_eq!(outcome.deleted_count, 0, "an empty prefix is not an error");
+        assert!(outcome.deleted_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_rejects_malformed_segment_before_any_operation() {
+        let storage = RawDocsStorage::new(String::new()).await;
+        storage
+            .put_bytes("t1/w1/ns-a/sha1/doc.txt", b"x".to_vec(), "text/plain")
+            .await
+            .unwrap();
+
+        let before = storage.mem.lock().unwrap().len();
+        // Empty namespace segment fails validate_segment.
+        let result = storage.delete_prefix("t1", "w1", "").await;
+        assert!(result.is_err(), "empty namespace segment must be rejected");
+        let after = storage.mem.lock().unwrap().len();
+        assert_eq!(
+            before, after,
+            "a rejected segment must not trigger any list or delete operation"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_rejects_traversal_and_absolute_segments() {
+        let storage = RawDocsStorage::new(String::new()).await;
+        for bad in ["..", "../etc", "/etc/passwd", "/", "a/b"] {
+            let result = storage.delete_prefix("t1", "w1", bad).await;
+            assert!(
+                result.is_err(),
+                "segment '{bad}' must be rejected as a traversal/absolute-looking path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_prefix_is_idempotent_across_repeated_sweeps() {
+        let storage = RawDocsStorage::new(String::new()).await;
+        storage
+            .put_bytes("t1/w1/ns-a/sha1/doc.txt", b"x".to_vec(), "text/plain")
+            .await
+            .unwrap();
+
+        let first = storage.delete_prefix("t1", "w1", "ns-a").await.unwrap();
+        assert_eq!(first.deleted_count, 1, "first sweep deletes the seeded object");
+
+        let second = storage.delete_prefix("t1", "w1", "ns-a").await.unwrap();
+        assert_eq!(
+            second.deleted_count, 0,
+            "second sweep on an already-empty prefix is a no-op"
+        );
+        assert!(second.deleted_keys.is_empty());
     }
 }
