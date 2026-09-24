@@ -558,9 +558,6 @@ impl RawDocsStorage {
     /// no key is constructed, nothing outside the derived prefix is touched, and the delete
     /// set is never accepted from a caller.
     ///
-    /// RED-phase note (55.1-06 Task 2): this is currently a stub — see the GREEN commit for
-    /// the real implementation.
-    ///
     /// Idempotent: sweeping an already-empty prefix succeeds with a zero count.
     ///
     /// # Errors
@@ -569,11 +566,32 @@ impl RawDocsStorage {
     /// underlying list/delete error.
     pub async fn delete_prefix(
         &self,
-        _tenant: &str,
-        _workspace: &str,
-        _namespace: &str,
+        tenant: &str,
+        workspace: &str,
+        namespace: &str,
     ) -> Result<DeletePrefixOutcome, AwsStorageError> {
-        unimplemented!("delete_prefix: RED phase stub (55.1-06 Task 2) — GREEN not yet implemented")
+        // Validate every segment BEFORE composing or issuing anything — a malformed or
+        // traversing segment must never reach list_raw_docs/delete_object (T-55.1-03,
+        // T-55.1-04, T-55.1-20).
+        Self::validate_segment("tenant", tenant)?;
+        Self::validate_segment("workspace", workspace)?;
+        Self::validate_segment("namespace", namespace)?;
+
+        // Same {tenant}/{workspace}/{namespace}/ layout build_key uses — one derivation rule.
+        let prefix = format!("{tenant}/{workspace}/{namespace}/");
+
+        let objects = self.list_raw_docs(&prefix).await?;
+
+        let mut deleted_keys = Vec::with_capacity(objects.len());
+        for object in &objects {
+            self.delete_object(&object.key).await?;
+            deleted_keys.push(object.key.clone());
+        }
+
+        Ok(DeletePrefixOutcome {
+            deleted_count: deleted_keys.len(),
+            deleted_keys,
+        })
     }
 }
 
