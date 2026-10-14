@@ -4,11 +4,15 @@
 //! using Amazon DynamoDB as the authority store, so the live admin "My Instance"
 //! backend stops losing tenants/workspaces on every Lambda cold start.
 //!
-//! Implements the 8 [`WorkspaceService`] methods the live admin read/write paths
-//! actually exercise (tenant get/create/list, workspace create/insert/get/get-by-slug/list)
-//! and stubs the remaining ~17 verbatim from
+//! Implements the [`WorkspaceService`] methods the live admin read/write paths
+//! actually exercise (tenant get/create/list, workspace create/insert/get/get-by-slug/list,
+//! and workspace delete) and stubs the remaining ones from
 //! [`InMemoryWorkspaceService`](edgequake_core::InMemoryWorkspaceService) (they are off the
 //! live path and return zeros/empty/Ok exactly as the in-memory impl does).
+//!
+//! **A stub must not be used for a destructive method the API reports success for.**
+//! `delete_workspace` was once such a stub and silently left every row behind (see
+//! "Deletion" below); `delete_tenant` is still a stub — see its comment.
 //!
 //! ## Table Design (single PK/SK String table — mirrors `dynamodb_namespace.rs`)
 //!
@@ -22,8 +26,10 @@
 //! WSBYSLUG#{tenant_id}  {slug}          { workspace_id }     -- get_workspace_by_slug O(1), no Scan
 //! ```
 //!
-//! Only GetItem/PutItem/Query are used — NO GSI, NO Scan. Attribute names are
-//! `PK`/`SK` (same as the namespace table).
+//! Only GetItem/PutItem/DeleteItem/Query are used — NO GSI, NO Scan. Attribute names are
+//! `PK`/`SK` (same as the namespace table). The runtime role therefore needs
+//! `dynamodb:DeleteItem` on this table for `delete_workspace`; without it the delete
+//! returns an error (it never silently "succeeds").
 //!
 //! ## Consistent reads
 //!
@@ -42,6 +48,13 @@
 //! existing workspace's slug index. Full `TransactWriteItems` across the 2-3 items is
 //! intentionally OUT of scope for this single-tenant low-concurrency admin — the
 //! conditional put on the unique key is the required item.
+//!
+//! ## Deletion
+//!
+//! `delete_workspace` removes all three rows a workspace owns — `WSLIST#{tenant}/{id}`
+//! (cap slot), `WSBYSLUG#{tenant}/{slug}` (slug claim; only if it still points at this
+//! workspace) and `WS#{id}/META` — in that order, META LAST, so a partially-failed delete
+//! is completed by simply retrying it. Each step is an idempotent `DeleteItem`.
 //!
 //! ## Example
 //!
@@ -322,6 +335,46 @@ impl DynamoWorkspaceService {
             None => Ok(None),
         }
     }
+
+    /// Delete one item by `PK`/`SK`. Idempotent: DynamoDB treats deleting an absent
+    /// item as a successful no-op.
+    async fn delete_row(&self, pk: String, sk: String) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.config.table_name)
+            .key("PK", AttributeValue::S(pk))
+            .key("SK", AttributeValue::S(sk))
+            .send()
+            .await
+            .map_err(dynamo_err)?;
+        Ok(())
+    }
+
+    /// Delete one item by `PK`/`SK` only if its `workspace_id` attribute equals
+    /// `workspace_id`. Returns `false` when the condition failed (row absent or owned
+    /// by another workspace); any other storage error is returned.
+    async fn delete_row_if_owned(
+        &self,
+        pk: String,
+        sk: String,
+        workspace_id: Uuid,
+    ) -> Result<bool> {
+        let result = self
+            .client
+            .delete_item()
+            .table_name(&self.config.table_name)
+            .key("PK", AttributeValue::S(pk))
+            .key("SK", AttributeValue::S(sk))
+            .condition_expression("workspace_id = :wid")
+            .expression_attribute_values(":wid", AttributeValue::S(workspace_id.to_string()))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(ref e) if is_condition_check_failed(e) => Ok(false),
+            Err(e) => Err(dynamo_err(e)),
+        }
+    }
 }
 
 #[async_trait]
@@ -351,7 +404,7 @@ impl WorkspaceService for DynamoWorkspaceService {
         match meta_result {
             Ok(_) => {}
             Err(ref e) if is_condition_check_failed(e) => {
-                return Err(Error::validation(format!(
+                return Err(Error::conflict(format!(
                     "Tenant {} already exists",
                     tenant.tenant_id
                 )));
@@ -518,7 +571,7 @@ impl WorkspaceService for DynamoWorkspaceService {
         match slug_result {
             Ok(_) => {}
             Err(ref e) if is_condition_check_failed(e) => {
-                return Err(Error::validation(format!(
+                return Err(Error::conflict(format!(
                     "Workspace with slug '{}' already exists in this tenant",
                     workspace.slug
                 )));
@@ -603,7 +656,7 @@ impl WorkspaceService for DynamoWorkspaceService {
                         // Idempotent re-insert of the same workspace — fall through.
                     }
                     Some(_) => {
-                        return Err(Error::validation(format!(
+                        return Err(Error::conflict(format!(
                             "Workspace with slug '{}' already exists in this tenant",
                             workspace.slug
                         )));
@@ -843,6 +896,68 @@ impl WorkspaceService for DynamoWorkspaceService {
         Ok(workspace)
     }
 
+    /// Delete a workspace's three rows: `WSLIST#{tenant}/{id}`, `WSBYSLUG#{tenant}/{slug}`
+    /// and `WS#{id}/META`.
+    ///
+    /// This used to be a no-op stub returning `Ok(())`: the API cascade reported
+    /// success while all three rows stayed behind and kept counting toward the
+    /// tenant's `max_workspaces` cap (`create_workspace` counts `list_workspaces`).
+    ///
+    /// ## Order (retry-safe, no extra IAM beyond `dynamodb:DeleteItem`)
+    ///
+    /// 1. Read `WS#{id}/META` — the ONLY place the tenant id and slug are recorded
+    ///    (this table has no GSI/Scan). Absent META => already deleted => `Ok(())`,
+    ///    the same idempotent contract as the in-memory and PostgreSQL impls.
+    /// 2. Delete the `WSLIST` row — frees the cap slot first.
+    /// 3. Delete the `WSBYSLUG` row — frees the slug (otherwise re-creating a workspace
+    ///    with the same slug would fail with a bogus "already exists" conflict). The
+    ///    delete is CONDITIONAL on the index still pointing at THIS workspace so it can
+    ///    never release another workspace's slug claim.
+    /// 4. Delete `META` LAST — if any earlier step fails, META survives, so simply
+    ///    retrying the delete can still resolve the tenant/slug and finish the job.
+    ///
+    /// Every step is an idempotent `DeleteItem`; any storage error (including a missing
+    /// `dynamodb:DeleteItem` grant) is returned, never swallowed — a delete that did not
+    /// happen must not report success.
+    async fn delete_workspace(&self, workspace_id: Uuid) -> Result<()> {
+        // 1. Resolve tenant + slug from META (strongly consistent).
+        let Some(workspace) = self.read_workspace(workspace_id).await? else {
+            debug!(workspace_id = %workspace_id, "delete_workspace: no META row (already deleted)");
+            return Ok(());
+        };
+        let tenant_id = workspace.tenant_id;
+
+        // 2. WSLIST row (frees the cap slot).
+        let (list_pk, list_sk) = workspace_list_key(tenant_id, workspace_id);
+        self.delete_row(list_pk, list_sk).await?;
+
+        // 3. WSBYSLUG row — only if it still belongs to THIS workspace.
+        let (slug_pk, slug_sk) = workspace_by_slug_key(tenant_id, &workspace.slug);
+        if !self
+            .delete_row_if_owned(slug_pk, slug_sk, workspace_id)
+            .await?
+        {
+            // Index row absent (never written / already removed) or owned by a
+            // different workspace: nothing of ours to release.
+            debug!(
+                workspace_id = %workspace_id,
+                slug = %workspace.slug,
+                "delete_workspace: slug index absent or not owned by this workspace; left untouched"
+            );
+        }
+
+        // 4. META last (keeps a failed delete retryable).
+        let (ws_pk, ws_sk) = workspace_meta_key(workspace_id);
+        self.delete_row(ws_pk, ws_sk).await?;
+
+        info!(
+            workspace_id = %workspace_id,
+            tenant_id = %tenant_id,
+            "Deleted workspace (DynamoDB)"
+        );
+        Ok(())
+    }
+
     // ===================== Stubbed methods (off the live path) =====================
     // These return the SAME values InMemoryWorkspaceService returns
     // (empty/zeros/Ok) — they must compile and never panic on an admin call.
@@ -875,12 +990,12 @@ impl WorkspaceService for DynamoWorkspaceService {
     }
 
     async fn delete_tenant(&self, _tenant_id: Uuid) -> Result<()> {
-        // Stub: deletion cascade is off the live admin path.
-        Ok(())
-    }
-
-    async fn delete_workspace(&self, _workspace_id: Uuid) -> Result<()> {
-        // Stub: deletion cascade is off the live admin path.
+        // KNOWN GAP (same defect class as the fixed `delete_workspace`): this is still a
+        // no-op, so `DELETE /api/v1/tenants/{id}` reports 204 while the TENANT#/TENANTS
+        // rows and every workspace partition (WSLIST#/WSBYSLUG#/WS#) stay behind. Left
+        // unchanged deliberately: a real tenant delete is destructive and the API handler
+        // does not cascade per-workspace vector/graph/KV/namespace data, so it needs its
+        // own decision (implement with a full cascade, or return an explicit error).
         Ok(())
     }
 

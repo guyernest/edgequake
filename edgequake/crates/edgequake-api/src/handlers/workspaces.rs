@@ -294,7 +294,10 @@ pub async fn create_tenant(
         .workspace_service
         .create_tenant(tenant)
         .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map_err(|e| match e {
+            edgequake_core::Error::Conflict(msg) => ApiError::Conflict(msg),
+            other => ApiError::BadRequest(other.to_string()),
+        })?;
 
     // Auto-create a default workspace for the new tenant (R004)
     // This ensures users always have at least one workspace available
@@ -556,7 +559,10 @@ pub async fn update_tenant(
         .workspace_service
         .update_tenant(tenant)
         .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        .map_err(|e| match e {
+            edgequake_core::Error::Conflict(msg) => ApiError::Conflict(msg),
+            other => ApiError::Internal(other.to_string()),
+        })?;
 
     let response = TenantResponse {
         id: updated.tenant_id,
@@ -704,7 +710,10 @@ pub async fn create_workspace(
         .workspace_service
         .create_workspace(tenant_id, create_request)
         .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map_err(|e| match e {
+            edgequake_core::Error::Conflict(msg) => ApiError::Conflict(msg),
+            other => ApiError::BadRequest(other.to_string()),
+        })?;
 
     // ===================================================================
     // Phase 165 (D-05/D-06/D-14): namespace cascade — FATAL + idempotent.

@@ -175,7 +175,7 @@ impl WorkspaceService for WorkspaceServiceImpl {
         .await
         .map_err(|e| {
             if e.to_string().contains("duplicate key") || e.to_string().contains("unique constraint") {
-                Error::validation(format!("Tenant with slug '{}' already exists", tenant.slug))
+                Error::conflict(format!("Tenant with slug '{}' already exists", tenant.slug))
             } else {
                 Error::internal(format!("Failed to create tenant: {}", e))
             }
@@ -332,7 +332,7 @@ impl WorkspaceService for WorkspaceServiceImpl {
         .map_err(|e| Error::internal(format!("Failed to check workspace slug: {}", e)))?;
 
         if existing.is_some() {
-            return Err(Error::validation(format!(
+            return Err(Error::conflict(format!(
                 "Workspace with slug '{}' already exists in this tenant",
                 slug
             )));

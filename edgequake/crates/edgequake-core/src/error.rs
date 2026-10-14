@@ -32,6 +32,14 @@ pub enum Error {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// Conflict error — the operation lost a uniqueness race, or the entity it
+    /// would create already exists. Distinct from `Validation` because callers
+    /// (and HTTP handlers) must be able to tell "you asked for something
+    /// impossible" from "someone else got there first" WITHOUT matching on
+    /// message text. Maps to HTTP 409.
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     /// Not found error
     #[error("Not found: {0}")]
     NotFound(String),
@@ -72,6 +80,11 @@ impl Error {
     /// Create a new validation error.
     pub fn validation<S: Into<String>>(msg: S) -> Self {
         Error::Validation(msg.into())
+    }
+
+    /// Create a new conflict error (already-exists / lost uniqueness race).
+    pub fn conflict<S: Into<String>>(msg: S) -> Self {
+        Error::Conflict(msg.into())
     }
 
     /// Create a new internal error.
