@@ -6,8 +6,7 @@ use super::error::{self, ImportError};
 use super::limits::{MAX_KEY_BYTES, MAX_OBJECT_BYTES};
 
 /// The two source types an instance can be created with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceType {
     Okf,
     Documents,
@@ -71,6 +70,14 @@ impl Refusal {
     }
 }
 
+/// Whether `rel` ends with one of `exts` (lowercase, ASCII), ignoring ASCII case.
+pub fn has_extension(rel: &str, exts: &[&str]) -> bool {
+    let name = rel.as_bytes();
+    exts.iter().any(|e| {
+        name.len() >= e.len() && name[name.len() - e.len()..].eq_ignore_ascii_case(e.as_bytes())
+    })
+}
+
 /// Normalise the caller-typed `path` (an empty path scans the whole location).
 ///
 /// Refusals, in order: leading `/`, backslash, ASCII control character, a percent-escape of
@@ -132,8 +139,7 @@ pub fn check_rel(
     if destination_key_len(tenant, workspace, namespace, rel) > MAX_KEY_BYTES {
         return Err(Refusal::PathTooLong);
     }
-    let lower = rel.to_lowercase();
-    if !source_type.extensions().iter().any(|e| lower.ends_with(e)) {
+    if !has_extension(rel, source_type.extensions()) {
         return Err(Refusal::UnsupportedType);
     }
     Ok(())
@@ -147,8 +153,7 @@ pub fn precheck(source_type: SourceType, rel: &str, size: u64) -> Result<(), Ref
     if size > MAX_OBJECT_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let lower = rel.to_lowercase();
-    if !source_type.extensions().iter().any(|e| lower.ends_with(e)) {
+    if !has_extension(rel, source_type.extensions()) {
         return Err(Refusal::UnsupportedType);
     }
     Ok(())
@@ -168,10 +173,14 @@ pub fn destination_key(
         .map_err(|_| Refusal::UnsafePath)
 }
 
+/// Whether `rel` is a markdown file.
+pub fn is_markdown(rel: &str) -> bool {
+    has_extension(rel, &[".md", ".markdown"])
+}
+
 /// `text/markdown` for markdown, otherwise no content-type.
 pub fn content_type_for(rel: &str) -> Option<&'static str> {
-    let lower = rel.to_lowercase();
-    (lower.ends_with(".md") || lower.ends_with(".markdown")).then_some("text/markdown")
+    is_markdown(rel).then_some("text/markdown")
 }
 
 #[cfg(test)]

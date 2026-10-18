@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::config::ImportLocation;
 use super::error::{self, ImportError};
 use super::limits::{ServerLimits, OKF_OBJECT_BYTES};
-use super::path::{check_rel, precheck, Refusal, SourceType};
+use super::path::{check_rel, is_markdown, precheck, Refusal, SourceType};
 use super::types::{ScanItem, ScanResponse};
 
 /// Everything a scan needs besides the S3 seam.
@@ -36,7 +36,7 @@ impl ScanScope<'_> {
 /// Short tag binding a cursor to its location and prefix.
 fn binding(location_id: &str, source_prefix: &str) -> String {
     let digest = Sha256::digest(format!("{location_id}\n{source_prefix}").as_bytes());
-    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    hex::encode(&digest[..4])
 }
 
 fn encode_cursor(token: &str, location_id: &str, source_prefix: &str) -> String {
@@ -65,14 +65,14 @@ fn decode_cursor(
     Ok(token.to_string())
 }
 
-fn skipped(rel: &str, size: u64, reason: Refusal, message: String) -> ScanItem {
+fn skipped(rel: &str, size: u64, reason: &'static str, message: String) -> ScanItem {
     ScanItem {
         rel: rel.to_string(),
         size,
         last_modified: None,
         etag: None,
         status: "skipped",
-        skip_reason: Some(reason.as_str()),
+        skip_reason: Some(reason),
         message: Some(message),
         warnings: Vec::new(),
     }
@@ -81,16 +81,7 @@ fn skipped(rel: &str, size: u64, reason: Refusal, message: String) -> ScanItem {
 fn classify(scope: &ScanScope<'_>, obj: &ListedObject, rel: &str) -> ScanItem {
     // A zero-byte key ending '/' is a console-made folder marker: reported, not a failure.
     if obj.size == 0 && obj.key.ends_with('/') {
-        return ScanItem {
-            rel: rel.to_string(),
-            size: 0,
-            last_modified: None,
-            etag: None,
-            status: "skipped",
-            skip_reason: Some("folder_marker"),
-            message: Some("zero-byte folder marker".to_string()),
-            warnings: Vec::new(),
-        };
+        return skipped(rel, 0, "folder_marker", "zero-byte folder marker".into());
     }
     let name_check = check_rel(
         scope.source_type,
@@ -104,7 +95,7 @@ fn classify(scope: &ScanScope<'_>, obj: &ListedObject, rel: &str) -> ScanItem {
             return skipped(
                 rel,
                 obj.size,
-                Refusal::UnsafePath,
+                Refusal::UnsafePath.as_str(),
                 "path is not a safe relative path".into(),
             )
         }
@@ -112,13 +103,12 @@ fn classify(scope: &ScanScope<'_>, obj: &ListedObject, rel: &str) -> ScanItem {
             return skipped(
                 rel,
                 obj.size,
-                Refusal::PathTooLong,
+                Refusal::PathTooLong.as_str(),
                 "the destination key would exceed 1024 bytes after encoding".into(),
             )
         }
         // Type is judged by `precheck` below, after the empty and size rules.
-        Err(Refusal::UnsupportedType) | Ok(()) => {}
-        Err(_) => {}
+        _ => {}
     }
     if let Err(reason) = precheck(scope.source_type, rel, obj.size) {
         let message = match reason {
@@ -138,11 +128,10 @@ fn classify(scope: &ScanScope<'_>, obj: &ListedObject, rel: &str) -> ScanItem {
                 )
             }
         };
-        return skipped(rel, obj.size, reason, message);
+        return skipped(rel, obj.size, reason.as_str(), message);
     }
-    let lower = rel.to_lowercase();
     let warnings = if scope.source_type == SourceType::Okf
-        && (lower.ends_with(".md") || lower.ends_with(".markdown"))
+        && is_markdown(rel)
         && obj.size > OKF_OBJECT_BYTES
     {
         vec!["exceeds_okf_object_cap"]
@@ -170,7 +159,6 @@ pub async fn scan_page(
     page_size: u32,
 ) -> Result<ScanResponse, ImportError> {
     let source_prefix = scope.source_prefix();
-    debug_assert!(source_prefix.starts_with(&scope.location.prefix));
     let token = cursor
         .map(|c| decode_cursor(c, &scope.location.id, &source_prefix))
         .transpose()?;

@@ -281,7 +281,7 @@ fn extract_api_key(request: &Request) -> Option<String> {
 /// `authorizer.jwt.claims.sub` inside this header's JSON payload. The sibling header
 /// `x-amzn-lambda-context` also arrives but carries NO identity (`identity: null`) and
 /// MUST NOT be used for auth decisions.
-const GATEWAY_REQUEST_CONTEXT_HEADER: &str = "x-amzn-request-context";
+pub(crate) const GATEWAY_REQUEST_CONTEXT_HEADER: &str = "x-amzn-request-context";
 
 /// Sentinel `sub` used when `TRUST_GATEWAY` is enabled but the gateway request-context
 /// header is absent, malformed, or missing the claim. Extraction NEVER rejects a request

@@ -18,10 +18,8 @@ use super::scan::{scan_page, ScanScope};
 use super::sink::{ImportSink, RawDocsSink};
 use super::tenant::resolve_tenant;
 use super::types::{CopyRequest, CopyResponse, LocationsResponse, ScanRequest, ScanResponse};
-use crate::middleware::trust_gateway_enabled;
+use crate::middleware::{trust_gateway_enabled, GATEWAY_REQUEST_CONTEXT_HEADER};
 use crate::state::AppState;
-
-const REQUEST_CONTEXT_HEADER: &str = "x-amzn-request-context";
 
 /// Everything the operations need, injectable for tests.
 pub struct ImportRuntime {
@@ -79,7 +77,7 @@ fn caller(rt: &ImportRuntime, headers: &HeaderMap) -> Result<Caller, ImportError
         return Err(ImportError::not_configured());
     };
     let context = headers
-        .get(REQUEST_CONTEXT_HEADER)
+        .get(GATEWAY_REQUEST_CONTEXT_HEADER)
         .and_then(|v| v.to_str().ok());
     // A present but unreadable X-Tenant-ID is a conflict, not an absent header.
     let header = headers.get("x-tenant-id").map(|v| v.to_str().unwrap_or(""));

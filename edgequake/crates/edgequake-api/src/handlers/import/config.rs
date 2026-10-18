@@ -39,7 +39,7 @@ pub struct ImportLocation {
 /// First 16 lowercase hex characters of SHA-256 over the UTF-8 bytes of the location uri.
 pub fn location_id(uri: &str) -> String {
     let digest = Sha256::digest(uri.as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    hex::encode(&digest[..8])
 }
 
 impl ImportLocation {

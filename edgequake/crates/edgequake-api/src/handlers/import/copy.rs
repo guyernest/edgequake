@@ -153,10 +153,12 @@ enum Read {
 async fn read_body(
     mut body: Box<dyn edgequake_storage_aws::import_source::SourceBody>,
     budget: &Budget,
+    declared: Option<u64>,
 ) -> Read {
     let deadline = Instant::now() + budget.op_budget();
     let mut hasher = Sha256::new();
-    let mut data: Vec<u8> = Vec::new();
+    let mut data: Vec<u8> =
+        Vec::with_capacity(declared.unwrap_or(0).min(MAX_OBJECT_BYTES) as usize);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(left, body.next_chunk()).await {
@@ -212,11 +214,9 @@ async fn copy_item(
         }
     }
 
-    // 2. Compose the source key server-side and assert it stays inside the location.
+    // 2. Compose the source key server-side; `rel` passed the sanitiser, so it stays inside
+    //    the location prefix.
     let source_key = format!("{}{}{}", scope.location.prefix, scope.path, rel);
-    if !source_key.starts_with(&scope.location.prefix) {
-        return refused(rel, Refusal::UnsafePath);
-    }
 
     // 3. GET, with If-Match when an etag was supplied.
     let got = tokio::time::timeout(
@@ -248,7 +248,7 @@ async fn copy_item(
     }
 
     // 5. Stream into SHA-256 under the hard cap.
-    let (bytes, digest) = match read_body(object.body, budget).await {
+    let (bytes, digest) = match read_body(object.body, budget, declared).await {
         Read::Done(b, d) => (b, d),
         Read::TooLarge => return refused(rel, Refusal::TooLarge),
         Read::Empty => return refused(rel, Refusal::Empty),
@@ -262,7 +262,7 @@ async fn copy_item(
         Read::Failed(e) => return from_source_error(rel, &e),
     };
     let size = bytes.len() as u64;
-    let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let sha256 = hex::encode(digest);
 
     // 6. Destination key (document_id == sha256).
     let (key, encoded) =

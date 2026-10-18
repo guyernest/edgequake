@@ -50,6 +50,8 @@ pub enum RelativePathDecodeError {
     NotUtf8,
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// Encode a relative path into a single key segment (codec version 1).
 pub fn encode_relative_path(rel: &str) -> String {
     let mut out = String::with_capacity(rel.len());
@@ -60,8 +62,10 @@ pub fn encode_relative_path(rel: &str) -> String {
             c if c.is_ascii() => out.push(c),
             c => {
                 let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).as_bytes() {
-                    out.push_str(&format!("%{b:02X}"));
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push('%');
+                    out.push(HEX_UPPER[(b >> 4) as usize] as char);
+                    out.push(HEX_UPPER[(b & 0xF) as usize] as char);
                 }
             }
         }

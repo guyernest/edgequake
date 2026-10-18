@@ -91,9 +91,26 @@ use crate::handlers;
 use crate::middleware::{trust_gateway_enabled, trust_gateway_extract};
 use crate::state::AppState;
 
-/// Route-level body limit for the S3 import routes (`server_limits.request_body_bytes_max`).
+/// Route-level body limit (256 KiB; the global layer is 50 MiB) for the S3 import routes (`server_limits.request_body_bytes_max`).
 fn import_body_limit() -> axum::extract::DefaultBodyLimit {
     axum::extract::DefaultBodyLimit::max(handlers::import::limits::REQUEST_BODY_BYTES_MAX)
+}
+
+/// Phase 55.1.1: same-account S3 import routes, shared by both router scopes.
+fn import_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/documents/import/locations",
+            get(handlers::import_locations).layer(import_body_limit()),
+        )
+        .route(
+            "/documents/import/scan",
+            post(handlers::import_scan).layer(import_body_limit()),
+        )
+        .route(
+            "/documents/import/copy",
+            post(handlers::import_copy).layer(import_body_limit()),
+        )
 }
 
 /// Create the API router.
@@ -328,20 +345,7 @@ fn api_v1_routes() -> Router<AppState> {
         )
         // Phase 143: Presigned-S3 raw-docs upload — MUST come before /documents/{document_id}
         .route("/documents/presign", post(handlers::presign_upload))
-        // Phase 55.1.1: same-account S3 import. Route-level 256 KiB body limit: the global
-        // layer is 50 MiB, so without it a huge JSON body would be buffered first.
-        .route(
-            "/documents/import/locations",
-            get(handlers::import_locations).layer(import_body_limit()),
-        )
-        .route(
-            "/documents/import/scan",
-            post(handlers::import_scan).layer(import_body_limit()),
-        )
-        .route(
-            "/documents/import/copy",
-            post(handlers::import_copy).layer(import_body_limit()),
-        )
+        .merge(import_routes())
         .route("/documents/raw", get(handlers::list_raw_docs))
         .route("/documents/raw", delete(handlers::delete_raw_docs_prefix))
         // PDF Upload (SPEC-007) - MUST come before /documents/{document_id}
@@ -594,20 +598,7 @@ fn namespace_scoped_routes() -> Router<AppState> {
         )
         // Phase 143: Presigned-S3 raw-docs upload — MUST come before /documents/{document_id}
         .route("/documents/presign", post(handlers::presign_upload))
-        // Phase 55.1.1: same-account S3 import. Route-level 256 KiB body limit: the global
-        // layer is 50 MiB, so without it a huge JSON body would be buffered first.
-        .route(
-            "/documents/import/locations",
-            get(handlers::import_locations).layer(import_body_limit()),
-        )
-        .route(
-            "/documents/import/scan",
-            post(handlers::import_scan).layer(import_body_limit()),
-        )
-        .route(
-            "/documents/import/copy",
-            post(handlers::import_copy).layer(import_body_limit()),
-        )
+        .merge(import_routes())
         .route("/documents/raw", get(handlers::list_raw_docs))
         .route("/documents/raw", delete(handlers::delete_raw_docs_prefix))
         .route("/documents/{document_id}", get(handlers::get_document))
