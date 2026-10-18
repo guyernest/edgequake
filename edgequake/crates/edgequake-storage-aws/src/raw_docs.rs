@@ -441,6 +441,54 @@ impl RawDocsStorage {
         Ok(())
     }
 
+    /// Store `bytes` at `key` with exactly the three metadata names a browser upload
+    /// through [`Self::mint_presigned_put`] carries: `filename` (the ENCODED relative
+    /// path), `sha256` and `namespace`. `content_type` is omitted when `None`.
+    ///
+    /// Used by the S3 import copy so an imported object is indistinguishable from a
+    /// presigned browser upload (phase 55.1.1, D-10).
+    ///
+    /// # Errors
+    ///
+    /// Returns `AwsStorageError::S3Error` on any SDK error.
+    pub async fn put_object_with_metadata(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        sha256: &str,
+        namespace: &str,
+        content_type: Option<&str>,
+    ) -> Result<(), AwsStorageError> {
+        use aws_sdk_s3::primitives::ByteStream;
+
+        // Empty bucket → in-memory store (unit-test / in-memory path), as `put_bytes`.
+        if self.bucket.is_empty() {
+            self.mem
+                .lock()
+                .expect("raw-docs in-memory lock poisoned")
+                .insert(key.to_string(), bytes);
+            return Ok(());
+        }
+
+        let mut req = self
+            .s3_client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(bytes))
+            .metadata("filename", filename)
+            .metadata("sha256", sha256)
+            .metadata("namespace", namespace);
+        if let Some(ct) = content_type {
+            req = req.content_type(ct);
+        }
+        req.send()
+            .await
+            .map_err(|e| AwsStorageError::S3Error(format!("put_object '{}': {}", key, e)))?;
+        Ok(())
+    }
+
     /// Delete the object at `key` from S3.
     ///
     /// Phase 165-03 (D-07 — "deleted means gone"): the document-purge cascade calls this

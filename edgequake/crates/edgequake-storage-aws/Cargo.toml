@@ -44,6 +44,7 @@ uuid = { workspace = true }
 # AWS SDK
 aws-config = "1.5"
 aws-sdk-s3 = "1.55"
+aws-sdk-sts = "1"
 aws-sdk-dynamodb = { version = "1.53", optional = true }
 aws-sdk-athena = { version = "1.50", optional = true }
 aws-sdk-s3vectors = { version = "1.17", optional = true }
@@ -52,6 +53,7 @@ aws-smithy-runtime-api = "1.7"
 
 # Additional utilities
 base64 = "0.22"
+bytes = "1"
 
 # Vector operations
 # Using instant-distance for HNSW implementation (pure Rust, fast)

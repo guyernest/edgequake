@@ -1,0 +1,897 @@
+{
+  "contract_version": 1,
+  "note": "Shared contract for the graphrag-api S3-import routes (Phase 55.1.1). This file is read by BOTH halves: the TypeScript transport tests in apps/graph-rag-admin/src/lib/api/s3-import.test.ts (and instance-source-type.test.ts) in this repo, and the Rust handlers in the separate edgequake repo, which are implemented from 55.1.1-GRAPHRAG-API-SPEC.md. A case that fails on one side means the implementation on that side is wrong, or this fixture is wrong and both sides change together; an expected value is never edited to make one side pass.",
+  "routes": {
+    "locations": "GET /documents/import/locations",
+    "scan": "POST /documents/import/scan",
+    "copy": "POST /documents/import/copy"
+  },
+  "limits": {
+    "scan_page_size_max": 1000,
+    "copy_items_max": 100,
+    "copy_deadline_ms": 20000,
+    "max_object_bytes": 52428800,
+    "okf_object_bytes": 8388608
+  },
+  "server_limits": {
+    "request_body_bytes_max": 262144,
+    "copy_concurrency_max": 8,
+    "copy_byte_budget_bytes": 50331648,
+    "copy_hard_stop_ms": 25000,
+    "s3_operation_timeout_ms": 10000
+  },
+  "location_id_rule": "first 16 lowercase hex characters of sha256 over the UTF-8 bytes of the location uri",
+  "location_id_cases": [
+    {
+      "uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+      "id": "000f616e6119fe91"
+    },
+    {
+      "uri": "s3://partner-staging-example/okf/",
+      "id": "eb63e1b617525d7c"
+    }
+  ],
+  "source_types": [
+    "okf",
+    "documents"
+  ],
+  "request_keys": {
+    "scan": [
+      "namespace",
+      "location_id",
+      "path",
+      "source_type",
+      "cursor",
+      "page_size"
+    ],
+    "copy": [
+      "namespace",
+      "location_id",
+      "path",
+      "source_type",
+      "dry_run",
+      "items"
+    ],
+    "copy_item": [
+      "rel",
+      "etag"
+    ]
+  },
+  "forbidden_request_keys": [
+    "bucket",
+    "key",
+    "s3_key",
+    "object_key",
+    "version",
+    "version_id",
+    "prefix",
+    "destination",
+    "uri",
+    "tenant_id",
+    "workspace_id"
+  ],
+  "request_rejection_reasons": [
+    "location_not_allowed",
+    "unsafe_path",
+    "path_too_long",
+    "cursor_mismatch",
+    "unknown_source_type",
+    "invalid_namespace",
+    "limit_exceeded",
+    "import_not_configured",
+    "invalid_tenant"
+  ],
+  "path_rules": [
+    "path is the caller-typed prefix inside the location; an empty path scans the whole location",
+    "refuse as unsafe_path, in this order: a leading '/', a backslash, any ASCII control character (U+0000-U+001F, U+007F), a percent-escape of '/', '\\' or '.' (%2F, %5C, %2E in either case), and, after removing ONE trailing '/', any empty, '.' or '..' segment",
+    "then refuse as path_too_long when the UTF-8 byte length of the path as sent exceeds 1024",
+    "otherwise normalized is the path with a trailing '/' appended when it is non-empty and missing one",
+    "generated:{repeat,times} in a case stands for the string `repeat` repeated `times` times"
+  ],
+  "safe_path_cases": [
+    {
+      "name": "empty_scans_whole_location",
+      "path": "",
+      "normalized": ""
+    },
+    {
+      "name": "bare_directory",
+      "path": "service-course",
+      "normalized": "service-course/"
+    },
+    {
+      "name": "directory_with_slash",
+      "path": "service-course/",
+      "normalized": "service-course/"
+    },
+    {
+      "name": "nested",
+      "path": "a/b/c/",
+      "normalized": "a/b/c/"
+    },
+    {
+      "name": "non_ascii",
+      "path": "名/",
+      "normalized": "名/"
+    },
+    {
+      "name": "dot_inside_name",
+      "path": "release-2.0/",
+      "normalized": "release-2.0/"
+    },
+    {
+      "name": "space_inside_name",
+      "path": "docs v2/",
+      "normalized": "docs v2/"
+    },
+    {
+      "name": "exactly_1024_bytes",
+      "generated": {
+        "repeat": "abcdefg/",
+        "times": 128
+      },
+      "normalized_equals_input": true
+    }
+  ],
+  "unsafe_path_cases": [
+    {
+      "name": "parent_only",
+      "path": "../",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "parent_bare",
+      "path": "..",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "parent_inside",
+      "path": "a/../b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "current_dir_leading",
+      "path": "./a/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "current_dir_inside",
+      "path": "a/./b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "leading_slash",
+      "path": "/abs/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "doubled_separator",
+      "path": "a//b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "backslash",
+      "path": "a\\b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "control_char_u0001",
+      "path": "a\u0001b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "control_char_del",
+      "path": "a\u007fb/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "nul",
+      "path": "a\u0000b/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "encoded_slash_upper",
+      "path": "a%2Fb/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "encoded_backslash_lower",
+      "path": "a%5cb/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "encoded_dots",
+      "path": "%2E%2E/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "s3_uri_pasted_as_path",
+      "path": "s3://other-bucket/x/",
+      "reason": "unsafe_path"
+    },
+    {
+      "name": "over_1024_bytes",
+      "generated": {
+        "repeat": "abcdefgh/",
+        "times": 114
+      },
+      "reason": "path_too_long"
+    }
+  ],
+  "managed_scope_cases": {
+    "note": "A managed location is always s3://{import bucket}/{tenant}/ for the CALLER's tenant. The resolved source prefix is {caller tenant}/{normalized path}; no case may ever resolve under another tenant.",
+    "tenants": {
+      "caller": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d",
+      "other": "1f2e3d4c-5b6a-5978-8a9b-0c1d2e3f4a5b"
+    },
+    "import_bucket": "pmcp-graphrag-import-123456789012-us-east-1",
+    "cases": [
+      {
+        "name": "own_location_with_directory",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "service-course/",
+        "expected": {
+          "resolved_source_prefix": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/service-course/"
+        }
+      },
+      {
+        "name": "own_location_empty_path",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "",
+        "expected": {
+          "resolved_source_prefix": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/"
+        }
+      },
+      {
+        "name": "own_location_bare_directory_gets_slash",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "service-course",
+        "expected": {
+          "resolved_source_prefix": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/service-course/"
+        }
+      },
+      {
+        "name": "own_location_path_traverses_to_other_tenant",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "../1f2e3d4c-5b6a-5978-8a9b-0c1d2e3f4a5b/service-course/",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "unsafe_path"
+        }
+      },
+      {
+        "name": "own_location_path_names_other_tenant_stays_contained",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "1f2e3d4c-5b6a-5978-8a9b-0c1d2e3f4a5b/service-course/",
+        "expected": {
+          "resolved_source_prefix": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/1f2e3d4c-5b6a-5978-8a9b-0c1d2e3f4a5b/service-course/"
+        }
+      },
+      {
+        "name": "own_location_encoded_traversal",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "a%2F..%2F/",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "unsafe_path"
+        }
+      },
+      {
+        "name": "own_location_doubled_separator",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "path": "a//b/",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "unsafe_path"
+        }
+      },
+      {
+        "name": "own_location_path_too_long",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+        "location_id": "000f616e6119fe91",
+        "generated": {
+          "repeat": "abcdefgh/",
+          "times": 114
+        },
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "path_too_long"
+        }
+      },
+      {
+        "name": "other_tenants_managed_location",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/1f2e3d4c-5b6a-5978-8a9b-0c1d2e3f4a5b/",
+        "location_id": "072fcea78edc2e7f",
+        "path": "",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "location_not_allowed"
+        }
+      },
+      {
+        "name": "import_bucket_root",
+        "location_uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/",
+        "location_id": "36ed73d67531484d",
+        "path": "",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "location_not_allowed"
+        }
+      },
+      {
+        "name": "raw_docs_bucket",
+        "location_uri": "s3://pmcp-graphrag-raw-docs-123456789012-us-east-1/",
+        "location_id": "50e786095494d5db",
+        "path": "",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "location_not_allowed"
+        }
+      },
+      {
+        "name": "snapshots_bucket",
+        "location_uri": "s3://pmcp-snapshots-123456789012-us-east-1/",
+        "location_id": "8819822035440fa4",
+        "path": "",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "location_not_allowed"
+        }
+      },
+      {
+        "name": "unknown_location_id",
+        "location_uri": null,
+        "location_id": "0000000000000000",
+        "path": "",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "location_not_allowed"
+        }
+      }
+    ]
+  },
+  "tenant_resolution": {
+    "namespace_uuid": "742d0474-e7a6-4584-8a29-e30577a46aba",
+    "claim": "custom:organizationId",
+    "rule": "tenant = UUIDv5(trimmed claim, namespace_uuid). Refuse with 400 invalid_tenant, before any S3 call, when the claim is absent or blank, when X-Tenant-ID is present and is not that UUID (case-insensitive compare), or when the tenant would resolve to 'default' or to a non-UUID. The header alone is never trusted and the 'default' fallback is never used on these routes.",
+    "cases": [
+      {
+        "name": "claim_only",
+        "claim": "org-example-1",
+        "header": null,
+        "expected": {
+          "tenant": "08ab1bef-ca50-5abe-addb-32df42656ab3"
+        }
+      },
+      {
+        "name": "padded_claim_trimmed",
+        "claim": "  org-example-1  ",
+        "header": null,
+        "expected": {
+          "tenant": "08ab1bef-ca50-5abe-addb-32df42656ab3"
+        }
+      },
+      {
+        "name": "matching_header",
+        "claim": "org-example-1",
+        "header": "08ab1bef-ca50-5abe-addb-32df42656ab3",
+        "expected": {
+          "tenant": "08ab1bef-ca50-5abe-addb-32df42656ab3"
+        }
+      },
+      {
+        "name": "matching_header_upper_case",
+        "claim": "org-example-1",
+        "header": "08AB1BEF-CA50-5ABE-ADDB-32DF42656AB3",
+        "expected": {
+          "tenant": "08ab1bef-ca50-5abe-addb-32df42656ab3"
+        }
+      },
+      {
+        "name": "conflicting_header",
+        "claim": "org-example-1",
+        "header": "f9cc5378-6928-586f-880d-5fc72fb5fccd",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      },
+      {
+        "name": "default_header",
+        "claim": "org-example-1",
+        "header": "default",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      },
+      {
+        "name": "non_uuid_header",
+        "claim": "org-example-1",
+        "header": "not-a-uuid",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      },
+      {
+        "name": "missing_claim_with_valid_looking_header",
+        "claim": null,
+        "header": "08ab1bef-ca50-5abe-addb-32df42656ab3",
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      },
+      {
+        "name": "missing_claim_and_header",
+        "claim": null,
+        "header": null,
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      },
+      {
+        "name": "blank_claim",
+        "claim": "   ",
+        "header": null,
+        "expected": {
+          "status": 400,
+          "code": "BAD_REQUEST",
+          "reason": "invalid_tenant"
+        }
+      }
+    ]
+  },
+  "scan_skip_reasons": [
+    "unsupported_type",
+    "too_large",
+    "empty",
+    "folder_marker",
+    "unsafe_path",
+    "path_too_long"
+  ],
+  "scan_warnings": [
+    "exceeds_okf_object_cap"
+  ],
+  "precheck_cases": [
+    {
+      "name": "okf_markdown_ok",
+      "source_type": "okf",
+      "rel": "src/index.md",
+      "size": 1234,
+      "expected": "ok"
+    },
+    {
+      "name": "okf_txt_unsupported",
+      "source_type": "okf",
+      "rel": "notes.txt",
+      "size": 10,
+      "expected": "unsupported_type"
+    },
+    {
+      "name": "okf_empty",
+      "source_type": "okf",
+      "rel": "a.md",
+      "size": 0,
+      "expected": "empty"
+    },
+    {
+      "name": "okf_one_over_cap",
+      "source_type": "okf",
+      "rel": "big.md",
+      "size": 52428801,
+      "expected": "too_large"
+    },
+    {
+      "name": "okf_exactly_cap_ok",
+      "source_type": "okf",
+      "rel": "edge.md",
+      "size": 52428800,
+      "expected": "ok"
+    },
+    {
+      "name": "okf_extension_case_insensitive_md",
+      "source_type": "okf",
+      "rel": "CAPS.MD",
+      "size": 5,
+      "expected": "ok"
+    },
+    {
+      "name": "okf_extension_case_insensitive_json",
+      "source_type": "okf",
+      "rel": "data.JSON",
+      "size": 5,
+      "expected": "ok"
+    },
+    {
+      "name": "okf_yaml_ok",
+      "source_type": "okf",
+      "rel": "schema/tables.yaml",
+      "size": 5,
+      "expected": "ok"
+    },
+    {
+      "name": "okf_pdf_unsupported",
+      "source_type": "okf",
+      "rel": "manual.pdf",
+      "size": 5,
+      "expected": "unsupported_type"
+    },
+    {
+      "name": "documents_pdf_ok",
+      "source_type": "documents",
+      "rel": "report.pdf",
+      "size": 100,
+      "expected": "ok"
+    },
+    {
+      "name": "documents_yaml_unsupported",
+      "source_type": "documents",
+      "rel": "config.yaml",
+      "size": 10,
+      "expected": "unsupported_type"
+    },
+    {
+      "name": "documents_empty_before_type",
+      "source_type": "documents",
+      "rel": "x.zip",
+      "size": 0,
+      "expected": "empty"
+    }
+  ],
+  "copy_outcomes": [
+    "created",
+    "unchanged",
+    "failed",
+    "deferred"
+  ],
+  "copy_dry_run_outcomes": [
+    "would_create",
+    "unchanged",
+    "failed",
+    "deferred"
+  ],
+  "copy_summary_keys": [
+    "created",
+    "would_create",
+    "unchanged",
+    "failed",
+    "deferred",
+    "bytes_copied",
+    "elapsed_ms"
+  ],
+  "result_rules": [
+    "one result per requested item, in request order; `rel` of results[i] equals `rel` of items[i]",
+    "every summary key is always present; created, would_create, unchanged, failed and deferred equal the number of results with that outcome",
+    "bytes_copied is the sum of size over created results; it is 0 in a dry run",
+    "a failed result always carries error.code from copy_item_error_codes and error.message",
+    "a deferred result carries no error",
+    "a dry run never reports created and a real copy never reports would_create"
+  ],
+  "copy_item_error_codes": [
+    "not_found",
+    "access_denied",
+    "source_changed",
+    "too_large",
+    "unsupported_type",
+    "empty",
+    "unsafe_path",
+    "path_too_long",
+    "read_failed",
+    "write_failed"
+  ],
+  "retryable_item_error_codes": [
+    "read_failed",
+    "write_failed"
+  ],
+  "examples": {
+    "locations": {
+      "response": {
+        "locations": [
+          {
+            "id": "000f616e6119fe91",
+            "kind": "managed",
+            "uri": "s3://pmcp-graphrag-import-123456789012-us-east-1/7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/",
+            "bucket": "pmcp-graphrag-import-123456789012-us-east-1",
+            "prefix": "7b0c2a5e-1d4f-5a6b-9c8d-0e1f2a3b4c5d/"
+          },
+          {
+            "id": "eb63e1b617525d7c",
+            "kind": "configured",
+            "uri": "s3://partner-staging-example/okf/",
+            "bucket": "partner-staging-example",
+            "prefix": "okf/"
+          }
+        ],
+        "limits": {
+          "scan_page_size_max": 1000,
+          "copy_items_max": 100,
+          "copy_deadline_ms": 20000,
+          "max_object_bytes": 52428800,
+          "okf_object_bytes": 8388608
+        }
+      }
+    },
+    "locations_unavailable": [
+      {
+        "status": 404,
+        "body": "",
+        "expected_kind": "routes_absent"
+      },
+      {
+        "status": 405,
+        "body": "",
+        "expected_kind": "routes_absent"
+      },
+      {
+        "status": 404,
+        "body": "{\"code\":\"NOT_FOUND\",\"message\":\"import is not configured on this environment\",\"details\":{\"reason\":\"import_not_configured\"}}",
+        "expected_kind": "not_configured"
+      }
+    ],
+    "locations_misrouted": {
+      "status": 404,
+      "body": "{\"message\":\"Not Found\"}"
+    },
+    "error_response": {
+      "status": 400,
+      "body": {
+        "code": "BAD_REQUEST",
+        "message": "import location not allowed",
+        "details": {
+          "reason": "location_not_allowed"
+        }
+      }
+    },
+    "scan": {
+      "request": {
+        "namespace": "service-course",
+        "location_id": "000f616e6119fe91",
+        "path": "service-course/",
+        "source_type": "okf",
+        "page_size": 500
+      },
+      "page_1": {
+        "location_id": "000f616e6119fe91",
+        "scanned_prefix": "service-course/",
+        "items": [
+          {
+            "rel": "index.md",
+            "size": 812,
+            "last_modified": "2026-10-17T10:00:00Z",
+            "etag": "\"5d41402abc4b2a76b9719d911017c592\"",
+            "status": "ok"
+          },
+          {
+            "rel": "src/part1-business/ch01-why.md",
+            "size": 20480,
+            "last_modified": "2026-10-17T10:00:01Z",
+            "etag": "\"7d793037a0760186574b0282f2f435e7\"",
+            "status": "ok"
+          },
+          {
+            "rel": "big/large.md",
+            "size": 9437184,
+            "last_modified": "2026-10-17T10:00:02Z",
+            "etag": "\"a87ff679a2f3e71d9181a67b7542122c\"",
+            "status": "ok",
+            "warnings": [
+              "exceeds_okf_object_cap"
+            ]
+          },
+          {
+            "rel": "images/a.png",
+            "size": 9120,
+            "status": "skipped",
+            "skip_reason": "unsupported_type",
+            "message": "extension .png is not accepted for an OKF bundle"
+          },
+          {
+            "rel": "drafts/",
+            "size": 0,
+            "status": "skipped",
+            "skip_reason": "folder_marker",
+            "message": "zero-byte folder marker"
+          },
+          {
+            "rel": "a/../b.md",
+            "size": 42,
+            "status": "skipped",
+            "skip_reason": "unsafe_path",
+            "message": "path contains a '..' segment"
+          }
+        ],
+        "next_cursor": "eyJ0IjoiMXNsOUZxIiwicCI6IjhjMmEifQ"
+      },
+      "page_2": {
+        "location_id": "000f616e6119fe91",
+        "scanned_prefix": "service-course/",
+        "items": [
+          {
+            "rel": "src/part2-ops/ch05-refunds.md",
+            "size": 15360,
+            "last_modified": "2026-10-17T10:00:03Z",
+            "etag": "\"c4ca4238a0b923820dcc509a6f75849b\"",
+            "status": "ok"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "copy": {
+      "request": {
+        "namespace": "service-course",
+        "location_id": "000f616e6119fe91",
+        "path": "service-course/",
+        "source_type": "okf",
+        "dry_run": false,
+        "items": [
+          {
+            "rel": "index.md",
+            "etag": "\"5d41402abc4b2a76b9719d911017c592\""
+          },
+          {
+            "rel": "src/part1-business/ch01-why.md",
+            "etag": "\"7d793037a0760186574b0282f2f435e7\""
+          },
+          {
+            "rel": "src/part2-ops/ch05-refunds.md",
+            "etag": "\"c4ca4238a0b923820dcc509a6f75849b\""
+          },
+          {
+            "rel": "src/part2-ops/ch06-escalation.md",
+            "etag": "\"c81e728d9d4c2f636f067f89cc14862c\""
+          },
+          {
+            "rel": "appendix/glossary.md",
+            "etag": "\"eccbc87e4b5ce2fe28308fd9f2a7baf3\""
+          }
+        ]
+      },
+      "response": {
+        "results": [
+          {
+            "rel": "index.md",
+            "outcome": "created",
+            "document_id": "9eda83f0d226b6c31f83a2e29f8aab633219eb190de49a07deac3aea77a68deb",
+            "size": 812
+          },
+          {
+            "rel": "src/part1-business/ch01-why.md",
+            "outcome": "unchanged",
+            "document_id": "96e214f4bca1e39602868a496c8af38b53f8d5177b8066f3931cc3227603dfd4",
+            "size": 20480
+          },
+          {
+            "rel": "src/part2-ops/ch05-refunds.md",
+            "outcome": "failed",
+            "error": {
+              "code": "source_changed",
+              "message": "the source object changed after the scan; scan again"
+            }
+          },
+          {
+            "rel": "src/part2-ops/ch06-escalation.md",
+            "outcome": "failed",
+            "error": {
+              "code": "access_denied",
+              "message": "the source object is not readable by graphrag-api"
+            }
+          },
+          {
+            "rel": "appendix/glossary.md",
+            "outcome": "deferred"
+          }
+        ],
+        "summary": {
+          "created": 1,
+          "would_create": 0,
+          "unchanged": 1,
+          "failed": 2,
+          "deferred": 1,
+          "bytes_copied": 812,
+          "elapsed_ms": 20412
+        }
+      }
+    },
+    "copy_dry_run": {
+      "request": {
+        "namespace": "service-course",
+        "location_id": "000f616e6119fe91",
+        "path": "service-course/",
+        "source_type": "okf",
+        "dry_run": true,
+        "items": [
+          {
+            "rel": "index.md",
+            "etag": "\"5d41402abc4b2a76b9719d911017c592\""
+          },
+          {
+            "rel": "src/part1-business/ch01-why.md",
+            "etag": "\"7d793037a0760186574b0282f2f435e7\""
+          },
+          {
+            "rel": "src/part2-ops/ch05-refunds.md",
+            "etag": "\"c4ca4238a0b923820dcc509a6f75849b\""
+          },
+          {
+            "rel": "src/part2-ops/ch06-escalation.md",
+            "etag": "\"c81e728d9d4c2f636f067f89cc14862c\""
+          },
+          {
+            "rel": "appendix/glossary.md",
+            "etag": "\"eccbc87e4b5ce2fe28308fd9f2a7baf3\""
+          }
+        ]
+      },
+      "response": {
+        "results": [
+          {
+            "rel": "index.md",
+            "outcome": "would_create",
+            "document_id": "9eda83f0d226b6c31f83a2e29f8aab633219eb190de49a07deac3aea77a68deb",
+            "size": 812
+          },
+          {
+            "rel": "src/part1-business/ch01-why.md",
+            "outcome": "unchanged",
+            "document_id": "96e214f4bca1e39602868a496c8af38b53f8d5177b8066f3931cc3227603dfd4",
+            "size": 20480
+          },
+          {
+            "rel": "src/part2-ops/ch05-refunds.md",
+            "outcome": "failed",
+            "error": {
+              "code": "not_found",
+              "message": "the source object was deleted after the scan"
+            }
+          },
+          {
+            "rel": "src/part2-ops/ch06-escalation.md",
+            "outcome": "failed",
+            "error": {
+              "code": "source_changed",
+              "message": "the If-Match precondition failed; scan again"
+            }
+          },
+          {
+            "rel": "appendix/glossary.md",
+            "outcome": "deferred"
+          }
+        ],
+        "summary": {
+          "created": 0,
+          "would_create": 1,
+          "unchanged": 1,
+          "failed": 2,
+          "deferred": 1,
+          "bytes_copied": 0,
+          "elapsed_ms": 1930
+        }
+      }
+    }
+  }
+}

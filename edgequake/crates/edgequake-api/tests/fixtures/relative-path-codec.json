@@ -1,0 +1,34 @@
+{
+  "codec_version": 1,
+  "note": "Pins the Rust encode_relative_path that 55.1.1-GRAPHRAG-API-SPEC.md asks the edgequake team to implement to the TypeScript codec in apps/graph-rag-admin/src/lib/instance-relative-path.ts. Both sides read this file (the TS side from relative-path-codec.conformance.test.ts). Every expectation was derived by hand from the three escape rules in adr-corpus-source-key-contract.md (escape '%' first as %25, then '/' as %2F, then every code point above U+007F as uppercase %XX UTF-8 bytes), not by calling the encoder. A case that fails means an implementation is wrong or this fixture is wrong and both sides change together; never edit an expected value to make one side pass.",
+  "key_shape": "{tenant}/{workspace}/{namespace}/{sha256}/{encode(rel)}",
+  "encode_cases": [
+    { "path": "index.md", "encoded": "index.md" },
+    { "path": "tables/refunds.md", "encoded": "tables%2Frefunds.md" },
+    { "path": "joins/posts__users.md", "encoded": "joins%2Fposts__users.md" },
+    { "path": "src/part1-business/ch01-why.md", "encoded": "src%2Fpart1-business%2Fch01-why.md" },
+    { "path": "deep/er/path/file.md", "encoded": "deep%2Fer%2Fpath%2Ffile.md" },
+    { "path": "src/ä.md", "encoded": "src%2F%C3%A4.md" },
+    { "path": "a%b.md", "encoded": "a%25b.md" },
+    { "path": "a%2Fb.md", "encoded": "a%252Fb.md" },
+    { "path": "100%.md", "encoded": "100%25.md" },
+    { "path": "dir/名.md", "encoded": "dir%2F%E5%90%8D.md" },
+    { "path": "emoji😀.md", "encoded": "emoji%F0%9F%98%80.md" },
+    { "path": "sp ace.md", "encoded": "sp ace.md" }
+  ],
+  "decode_error_cases": [
+    { "encoded": "bad%G1.md", "why": "non-hex digit after the escape character" },
+    { "encoded": "trail%2", "why": "truncated escape at the end of the value" }
+  ],
+  "unsafe_rel_cases": [
+    { "rel": "", "why": "empty path" },
+    { "rel": "/a.md", "why": "leading separator" },
+    { "rel": "a/", "why": "trailing separator" },
+    { "rel": "a\\b.md", "why": "backslash" },
+    { "rel": "a/../b.md", "why": "parent-directory segment" },
+    { "rel": "./a.md", "why": "current-directory segment" },
+    { "rel": "a//b.md", "why": "doubled separator (empty segment)" },
+    { "rel": "a\u0000b.md", "why": "NUL" },
+    { "rel": "a\u0007b.md", "why": "BEL control character" }
+  ]
+}
