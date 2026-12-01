@@ -2465,4 +2465,484 @@ mod retrieval_correctness_tests {
         let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
         assert_eq!(entity_names(&response.context), retrieval_order);
     }
+
+    // -------------------------------------------------------------------------
+    // Task 2: global leg, workspace twins, markers through every merge
+    // -------------------------------------------------------------------------
+
+    use edgequake_query::context::{
+        FALLBACK_KIND_VECTOR_SEARCH, METADATA_FALLBACK, REASON_NO_BM25_STORAGE,
+        REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE, REASON_NO_RELATIONSHIP_VECTORS,
+    };
+    use edgequake_query::RetrievalMode;
+    use edgequake_storage::{Bm25Document, Bm25Storage, MemoryBm25Storage};
+
+    async fn put_relationship_vec(
+        vs: &MemoryVectorStorage,
+        id: &str,
+        vector: Vec<f32>,
+        src: &str,
+        tgt: &str,
+        tenant: Option<&str>,
+    ) {
+        let mut meta = json!({
+            "type": "relationship",
+            "src_id": src,
+            "tgt_id": tgt,
+            "relation_type": "RELATED_TO",
+            "description": format!("{src} relates to {tgt}"),
+        });
+        if let Some(t) = tenant {
+            meta["tenant_id"] = json!(t);
+        }
+        vs.upsert(&[(id.to_string(), vector, meta)]).await.unwrap();
+    }
+
+    /// Hubs plus BREAD_SPAIN (2 edges) with one entity vector aligned to low()
+    /// and no relationship vector at all.
+    async fn hubs_and_one_matched_entity() -> (Arc<MemoryVectorStorage>, Arc<MemoryGraphStorage>) {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_hubs(&gs).await;
+        put_node(&gs, "BREAD_SPAIN").await;
+        put_edge(&gs, "BREAD_SPAIN", "LEAF0").await;
+        put_edge(&gs, "BREAD_SPAIN", "LEAF1").await;
+        put_entity_vec(&vs, "BREAD_SPAIN", low(), None).await;
+        (vs, gs)
+    }
+
+    async fn assert_matched_entity_first(mode: QueryMode) {
+        let (vs, gs) = hubs_and_one_matched_entity().await;
+        let p = provider().await;
+        let response = run(&engine(config(), &vs, &gs, &p), mode).await;
+
+        assert_eq!(
+            response.context.entities.first().map(|e| e.name.as_str()),
+            Some("BREAD_SPAIN"),
+            "entities: {:?}",
+            entity_names(&response.context)
+        );
+        assert!(
+            response.context.entities.iter().all(|e| e.score > 0.0),
+            "no score-0 placeholder entity: {:?}",
+            response
+                .context
+                .entities
+                .iter()
+                .map(|e| (&e.name, e.score))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(entity_names(&response.context), vec!["BREAD_SPAIN"]);
+        // Only the global leg fell back; the local leg matched.
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_VECTORS
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_without_relationship_vectors_puts_the_matched_entity_first() {
+        assert_matched_entity_first(QueryMode::Hybrid).await;
+    }
+
+    #[tokio::test]
+    async fn mix_without_relationship_vectors_puts_the_matched_entity_first() {
+        assert_matched_entity_first(QueryMode::Mix).await;
+    }
+
+    /// A -> B at cosine 0.8 and B -> C at cosine 0.5 against high().
+    async fn chain_relationships(vs: &MemoryVectorStorage, gs: &MemoryGraphStorage) {
+        for n in ["A", "B", "C", "D"] {
+            put_node(gs, n).await;
+        }
+        put_relationship_vec(
+            vs,
+            "rel-ab",
+            vec_with(&[(1, 0.8), (2, 0.6)]),
+            "A",
+            "B",
+            None,
+        )
+        .await;
+        put_relationship_vec(
+            vs,
+            "rel-bc",
+            vec_with(&[(1, 0.5), (2, 0.866_025_4)]),
+            "B",
+            "C",
+            None,
+        )
+        .await;
+    }
+
+    fn score_of(ctx: &QueryContext, name: &str) -> f32 {
+        ctx.entities
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("entity {name} missing: {:?}", entity_names(ctx)))
+            .score
+    }
+
+    #[tokio::test]
+    async fn global_endpoints_take_the_max_relationship_score() {
+        let vs = new_vs();
+        let gs = new_gs();
+        chain_relationships(&vs, &gs).await;
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Global).await;
+        let ctx = &response.context;
+
+        // B is reached by both relationships and takes the larger score.
+        assert!((score_of(ctx, "A") - 0.8).abs() < 1e-3);
+        assert!((score_of(ctx, "B") - 0.8).abs() < 1e-3);
+        assert!((score_of(ctx, "C") - 0.5).abs() < 1e-3);
+        assert!(ctx.entities.iter().all(|e| e.score > 0.0));
+        assert!(!ctx.metadata.contains_key(METADATA_FALLBACK));
+
+        // Hybrid with a local match D keeps A, B and C as well (D-08's drop
+        // never removes a real endpoint).
+        put_entity_vec(&vs, "D", low(), None).await;
+        let p = provider().await;
+        let hybrid = run(&engine(config(), &vs, &gs, &p), QueryMode::Hybrid).await;
+        let mut names = entity_names(&hybrid.context);
+        names.sort();
+        assert_eq!(names, vec!["A", "B", "C", "D"]);
+        assert!(hybrid.context.entities.iter().all(|e| e.score > 0.0));
+    }
+
+    #[tokio::test]
+    async fn global_below_threshold_reports_its_reason() {
+        let vs = new_vs();
+        let gs = new_gs();
+        for n in ["A", "B"] {
+            put_node(&gs, n).await;
+        }
+        put_relationship_vec(&vs, "rel-ab", far_vec(), "A", "B", None).await;
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Global).await;
+
+        assert!(response.context.entities.is_empty());
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn global_relationships_are_found_by_a_typed_search() {
+        let vs = new_vs();
+        let gs = new_gs();
+        for n in ["A", "B"] {
+            put_node(&gs, n).await;
+        }
+        let mut cfg = config();
+        cfg.max_relationships = 2; // untyped window 6, typed oversample 18
+                                   // Ten chunk vectors that outscore the relationship on the high-level
+                                   // embedding (cosine about 0.995 against 0.8).
+        for i in 0..10 {
+            put_chunk(
+                &vs,
+                &format!("chunk-{i}"),
+                vec_with(&[(1, 1.0), (10 + i, 0.1)]),
+                "a crowding chunk",
+            )
+            .await;
+        }
+        put_relationship_vec(
+            &vs,
+            "rel-ab",
+            vec_with(&[(1, 0.8), (2, 0.6)]),
+            "A",
+            "B",
+            None,
+        )
+        .await;
+        let p = provider().await;
+
+        let response = run(&engine(cfg, &vs, &gs, &p), QueryMode::Global).await;
+
+        let mut names = entity_names(&response.context);
+        names.sort();
+        assert_eq!(names, vec!["A", "B"]);
+        assert_eq!(response.context.relationships.len(), 1);
+        assert!(!response.context.metadata.contains_key(METADATA_FALLBACK));
+    }
+
+    async fn global_reason_for(rels: Vec<(String, &str, f32)>, cfg: SOTAQueryConfig) -> String {
+        let vs = new_vs();
+        let gs = new_gs();
+        for (id, tenant, score_dim) in rels {
+            // score_dim 1.0 aligns the relationship with high(); 0.0 is orthogonal.
+            let vector = if score_dim > 0.0 { high() } else { far_vec() };
+            put_relationship_vec(&vs, &id, vector, "A", "B", Some(tenant)).await;
+        }
+        let p = provider().await;
+        let response = engine(cfg, &vs, &gs, &p)
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Global)
+                    .with_tenant_id("tenant-a")
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+        let entries = response.context.fallback_entries();
+        assert_eq!(entries.len(), 1, "one global entry: {entries:?}");
+        entries[0]["reason"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn global_reason_never_reflects_another_tenants_relationships() {
+        let empty = global_reason_for(vec![], config()).await;
+        let other_tenant =
+            global_reason_for(vec![("rel-x".to_string(), "tenant-b", 1.0)], config()).await;
+        assert_eq!(empty, REASON_NO_RELATIONSHIP_VECTORS);
+        assert_eq!(other_tenant, REASON_NO_RELATIONSHIP_VECTORS);
+
+        // A window filled by another tenant's relationships (max_relationships 2
+        // means 6 requested, 6 returned) reads as a below-threshold miss.
+        let mut small = config();
+        small.max_relationships = 2;
+        let crowded: Vec<(String, &str, f32)> = (0..6)
+            .map(|i| (format!("rel-theirs-{i}"), "tenant-b", 1.0))
+            .collect();
+        let crowded_reason = global_reason_for(crowded, small).await;
+        let own_below =
+            global_reason_for(vec![("rel-mine".to_string(), "tenant-a", 0.0)], config()).await;
+        assert_eq!(crowded_reason, REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE);
+        assert_eq!(own_below, REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE);
+    }
+
+    /// E matched by local at about 0.3 and reached by global as an endpoint of a
+    /// relationship scoring about 0.8.
+    async fn duplicate_entity_fixture() -> (Arc<MemoryVectorStorage>, Arc<MemoryGraphStorage>) {
+        let vs = new_vs();
+        let gs = new_gs();
+        for n in ["E", "F"] {
+            put_node(&gs, n).await;
+        }
+        put_entity_vec(&vs, "E", vec_with(&[(0, 0.3), (3, 0.953_939_2)]), None).await;
+        put_relationship_vec(
+            &vs,
+            "rel-ef",
+            vec_with(&[(1, 0.8), (2, 0.6)]),
+            "E",
+            "F",
+            None,
+        )
+        .await;
+        (vs, gs)
+    }
+
+    fn assert_e_once_with_the_stronger_score(ctx: &QueryContext) {
+        let copies: Vec<f32> = ctx
+            .entities
+            .iter()
+            .filter(|e| e.name == "E")
+            .map(|e| e.score)
+            .collect();
+        assert_eq!(copies.len(), 1, "E appears once: {:?}", entity_names(ctx));
+        assert!(
+            (copies[0] - 0.8).abs() < 1e-3,
+            "E keeps the higher score (0.8), got {}",
+            copies[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_duplicate_entity_keeps_the_stronger_score() {
+        let (vs, gs) = duplicate_entity_fixture().await;
+
+        // Through query_hybrid.
+        let p = provider().await;
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Hybrid).await;
+        assert_e_once_with_the_stronger_score(&response.context);
+
+        // Through query_hybrid_with_vector_storage.
+        let p = provider().await;
+        let eng = engine(config(), &vs, &gs, &p);
+        let embedding: Arc<dyn EmbeddingProvider> = p.clone();
+        let storage: Arc<dyn VectorStorage> = vs.clone();
+        let response = eng
+            .query_with_workspace_config(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Hybrid)
+                    .context_only(),
+                embedding,
+                storage,
+            )
+            .await
+            .unwrap();
+        assert_e_once_with_the_stronger_score(&response.context);
+    }
+
+    /// An indexed BM25 corpus holding `text` under the doc id `chunk-bm25`.
+    async fn bm25_with(text: &str) -> Arc<MemoryBm25Storage> {
+        let bm25 = Arc::new(MemoryBm25Storage::new("test"));
+        let mut analyzer = edgequake_core::bm25_text::create_bm25_analyzer();
+        let terms = edgequake_core::bm25_text::tokenize_text(&mut analyzer, text);
+        bm25.index_batch(&[Bm25Document {
+            doc_id: "chunk-bm25".to_string(),
+            doc_length: terms.len(),
+            terms,
+            source_id: "doc-1".to_string(),
+        }])
+        .await
+        .unwrap();
+        bm25.update_corpus_stats().await.unwrap();
+        bm25
+    }
+
+    fn with_retrieval(mode: QueryMode, retrieval: RetrievalMode) -> QueryRequest {
+        let mut request = QueryRequest::new("ancient lighthouse keeper")
+            .with_mode(mode)
+            .context_only();
+        request.retrieval_mode = Some(retrieval);
+        request
+    }
+
+    #[tokio::test]
+    async fn bm25_retrieval_with_storage_runs_no_graph_leg() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // An entity that WOULD match if the graph leg ran.
+        put_entity_vec(&vs, "ENT", low(), None).await;
+        put_node(&gs, "ENT").await;
+        let bm25 = bm25_with("the ancient lighthouse keeper lit the lamp").await;
+        let p = provider().await;
+        let eng = engine(config(), &vs, &gs, &p).with_bm25_storage(bm25);
+
+        let response = eng
+            .query(with_retrieval(QueryMode::Local, RetrievalMode::Bm25))
+            .await
+            .unwrap();
+
+        // This path computes no embeddings and skips the graph merge, and the
+        // marker contract does not invent an entry for a leg that never ran.
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-bm25"]);
+        assert!(response.context.entities.is_empty());
+        assert!(!response.context.metadata.contains_key(METADATA_FALLBACK));
+    }
+
+    #[tokio::test]
+    async fn bm25_retrieval_without_storage_falls_back_to_vector_with_real_embeddings() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // A local miss whose raw query matches one chunk.
+        put_entity_vec(&vs, "ENT", far_vec(), None).await;
+        put_node(&gs, "ENT").await;
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        let p = provider().await;
+        let eng = engine(config(), &vs, &gs, &p); // no BM25 storage
+
+        let response = eng
+            .query(with_retrieval(QueryMode::Local, RetrievalMode::Bm25))
+            .await
+            .unwrap();
+
+        // The chunk comes back, which proves real embeddings were computed (at
+        // 70a6fcae the vector fallback received an empty embedding).
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![
+                entry(
+                    "local",
+                    FALLBACK_KIND_CHUNK_SEARCH,
+                    REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE
+                ),
+                entry("bm25", FALLBACK_KIND_VECTOR_SEARCH, REASON_NO_BM25_STORAGE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_retrieval_carries_the_vector_legs_markers() {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_entity_vec(&vs, "ENT", far_vec(), None).await;
+        put_node(&gs, "ENT").await;
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        let local_entry = entry(
+            "local",
+            FALLBACK_KIND_CHUNK_SEARCH,
+            REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+        );
+
+        // With BM25 storage: the fused context carries the local entry only.
+        let bm25 = bm25_with("the ancient lighthouse keeper lit the lamp").await;
+        let p = provider().await;
+        let with_storage = engine(config(), &vs, &gs, &p)
+            .with_bm25_storage(bm25)
+            .query(with_retrieval(QueryMode::Local, RetrievalMode::Hybrid))
+            .await
+            .unwrap();
+        let mut ids = chunk_ids(&with_storage.context);
+        ids.sort();
+        assert_eq!(ids, vec!["chunk-bm25", "chunk-raw"]);
+        assert_eq!(
+            with_storage.context.fallback_entries(),
+            vec![local_entry.clone()]
+        );
+
+        // Without BM25 storage: the local entry plus the bm25 vector_search one.
+        let p = provider().await;
+        let without_storage = engine(config(), &vs, &gs, &p)
+            .query(with_retrieval(QueryMode::Local, RetrievalMode::Hybrid))
+            .await
+            .unwrap();
+        assert_eq!(
+            without_storage.context.fallback_entries(),
+            vec![
+                local_entry,
+                entry("bm25", FALLBACK_KIND_VECTOR_SEARCH, REASON_NO_BM25_STORAGE),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_path_local_miss_falls_through() {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_entity_vec(&vs, "ENT", far_vec(), None).await;
+        put_node(&gs, "ENT").await;
+        put_hubs(&gs).await;
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        let p = provider().await;
+        let eng = engine(config(), &vs, &gs, &p);
+        let embedding: Arc<dyn EmbeddingProvider> = p.clone();
+        let storage: Arc<dyn VectorStorage> = vs.clone();
+
+        let response = eng
+            .query_with_workspace_config(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Local)
+                    .context_only(),
+                embedding,
+                storage,
+            )
+            .await
+            .unwrap();
+
+        assert!(response.context.entities.is_empty());
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE
+            )]
+        );
+    }
 }

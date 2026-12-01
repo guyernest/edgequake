@@ -76,9 +76,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::context::{
-    QueryContext, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
-    REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
-    REASON_NO_ENTITY_VECTORS,
+    QueryContext, RetrievedEntity, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
+    FALLBACK_KIND_VECTOR_SEARCH, REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_BM25_STORAGE,
+    REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
+    REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE, REASON_NO_RELATIONSHIP_VECTORS,
 };
 use crate::error::{QueryError, Result};
 use crate::helpers::{
@@ -276,6 +277,30 @@ fn typed_miss_reason(
         no_vectors
     } else {
         below_threshold
+    }
+}
+
+/// Add `entity` to `context`, or keep the stronger copy when the name is
+/// already present (review CX-02-H1).
+///
+/// `seen` maps an entity name to its slot in `context.entities`. A repeated
+/// name replaces the stored copy only when the new score is strictly higher, so
+/// a tie keeps the first copy and the slot keeps its first-appearance position.
+fn merge_entity_keep_stronger(
+    context: &mut QueryContext,
+    seen: &mut HashMap<String, usize>,
+    entity: &RetrievedEntity,
+) {
+    match seen.get(&entity.name) {
+        None => {
+            seen.insert(entity.name.clone(), context.entities.len());
+            context.add_entity(entity.clone());
+        }
+        Some(&slot) => {
+            if entity.score > context.entities[slot].score {
+                context.entities[slot] = entity.clone();
+            }
+        }
     }
 }
 
@@ -788,9 +813,12 @@ impl SOTAQueryEngine {
             .unwrap_or(crate::retrieval_mode::RetrievalMode::Vector);
         tracing::debug!(retrieval_mode = %retrieval_mode, "Selected retrieval mode");
 
-        // Step 3: Compute embeddings (skip if BM25-only -- no embeddings needed)
+        // Step 3: Compute embeddings (skip only if BM25-only AND BM25 storage is
+        // present -- no embeddings needed). Review CX-02-H2: a BM25 request on an
+        // engine without BM25 storage falls back to vector search, which needs
+        // real embeddings, so they are computed in that case too.
         let embed_start = std::time::Instant::now();
-        let embeddings = if retrieval_mode.uses_vector() {
+        let embeddings = if retrieval_mode.uses_vector() || self.bm25_storage.is_none() {
             QueryEmbeddings::compute(
                 &request.query,
                 &keywords,
@@ -1019,7 +1047,9 @@ impl SOTAQueryEngine {
 
         // Step 3: Compute embeddings using WORKSPACE-SPECIFIC provider
         let embed_start = std::time::Instant::now();
-        let embeddings = if retrieval_mode.uses_vector() {
+        // Review CX-02-H2: also computed when BM25 storage is absent, because the
+        // BM25 wrappers then fall back to vector search and need real embeddings.
+        let embeddings = if retrieval_mode.uses_vector() || self.bm25_storage.is_none() {
             QueryEmbeddings::compute(&request.query, &keywords, embedding_provider.as_ref())
                 .await?
         } else {
@@ -2671,21 +2701,30 @@ impl SOTAQueryEngine {
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Step 1: Vector search with HIGH-level keyword embedding
-        // This finds relationships relevant to broader concepts
-        let vector_results = self
+        // Step 1: TYPED vector search with HIGH-level keyword embedding.
+        // This finds relationships relevant to broader concepts. The search is
+        // typed (review CX-02-M1, FB-02-M4) so chunk and entity vectors cannot
+        // crowd the relationships out of the candidate window.
+        let requested = self.config.max_relationships * 3;
+        let relationship_vectors = self
             .vector_storage
-            .query(
-                &embeddings.high_level,
-                self.config.max_relationships * 3,
-                None,
-            )
+            .query_by_type(&embeddings.high_level, requested, "relationship", None)
             .await?;
 
-        // Step 2: Filter to relationship vectors only (LightRAG Global mode)
-        let relationship_vectors = filter_by_type(vector_results.clone(), VectorType::Relationship);
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = relationship_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
-        // Step 3: Extract relationships from vector results
+        // D-18: an endpoint entity takes the maximum score of the relationships
+        // that reach it, instead of a placeholder 0.0.
+        let mut endpoint_scores: HashMap<String, f32> = HashMap::new();
+
+        // Step 2/3: Extract relationships from the typed vector results
         for result in relationship_vectors
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -2714,6 +2753,12 @@ impl SOTAQueryEngine {
                 .unwrap_or("");
 
             if !src_id.is_empty() && !tgt_id.is_empty() {
+                for endpoint in [src_id, tgt_id] {
+                    endpoint_scores
+                        .entry(endpoint.to_string())
+                        .and_modify(|s| *s = s.max(result.score))
+                        .or_insert(result.score);
+                }
                 let rel_key = format!("{}->{}:{}", src_id, tgt_id, rel_type);
                 if seen_relationships.insert(rel_key) {
                     // Extract source tracking from vector metadata
@@ -2757,61 +2802,61 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 4: Fallback to popular entities if no relationship vectors found
+        // Step 4: No relationship cleared the threshold. D-10, D-20: answer from
+        // the chunks that match the RAW query and say so on this leg. The
+        // popular-entity fallback is gone, and no untyped search runs here.
         if entity_ids.is_empty() {
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    Some(2), // Min degree
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
-                )
-                .await?;
-
-            entity_ids = popular.iter().map(|(n, _)| n.id.clone()).collect();
-
-            for (node, degree) in popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
-                context.add_entity(entity);
-            }
-
-            // Get edges between popular entities
-            if !entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel =
-                        build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                    context.add_relationship(rel);
-                }
-            }
-        } else {
-            // Step 5: Batch fetch entities from relationship endpoints
-            let (nodes_map, degrees) = tokio::join!(
-                self.graph_storage.get_nodes_batch(&entity_ids),
-                self.graph_storage.node_degrees_batch(&entity_ids),
+            let reason = typed_miss_reason(
+                REASON_NO_RELATIONSHIP_VECTORS,
+                REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE,
+                relationship_vectors.len(),
+                requested,
+                eligible_hits,
             );
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            let nodes_map = nodes_map?;
-            let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+        // Step 5: Batch fetch entities from relationship endpoints
+        let (nodes_map, degrees) = tokio::join!(
+            self.graph_storage.get_nodes_batch(&entity_ids),
+            self.graph_storage.node_degrees_batch(&entity_ids),
+        );
 
-            // WHY: Iterate in relationship discovery order (entity_ids) instead of HashMap.
-            // Global mode discovers entities from relationship endpoints in vector search score order.
-            // Preserving that order ensures deterministic retrieval (same query → same results).
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = degrees.get(id).copied().unwrap_or(0);
-                    let entity = build_entity_from_node(id, &node.properties, degree, 0.0);
-                    context.add_entity(entity);
-                }
+        let nodes_map = nodes_map?;
+        let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+
+        // WHY: Iterate in relationship discovery order (entity_ids) instead of HashMap.
+        // Global mode discovers entities from relationship endpoints in vector search score order.
+        // Preserving that order ensures deterministic retrieval (same query → same results).
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = degrees.get(id).copied().unwrap_or(0);
+                let score = endpoint_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, score);
+                context.add_entity(entity);
             }
         }
 
-        // Step 6: Add chunks from vector search (filter to chunks)
+        // Step 6: Add chunks from vector search (filter to chunks). The untyped
+        // search runs only here, once relationships were found, so global's
+        // chunk evidence on relationship-capable indices is unchanged.
+        let vector_results = self
+            .vector_storage
+            .query(
+                &embeddings.high_level,
+                self.config.max_relationships * 3,
+                None,
+            )
+            .await?;
         let chunk_vectors = filter_by_type(vector_results, VectorType::Chunk);
         for result in chunk_vectors
             .iter()
@@ -2906,21 +2951,22 @@ impl SOTAQueryEngine {
 
         // Round-robin merge with deduplication
         let mut context = QueryContext::new();
-        let mut seen_entities = std::collections::HashSet::new();
+        let mut seen_entities: HashMap<String, usize> = HashMap::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Interleave entities
+        // Carry both legs' markers into the merged context, local first (D-13).
+        context.merge_markers_from(&local);
+        context.merge_markers_from(&global);
+
+        // Interleave entities. An entity both legs return keeps the HIGHER score
+        // (review CX-02-H1), whichever leg finished first.
         let max_len = local.entities.len().max(global.entities.len());
         for i in 0..max_len {
             if let Some(e) = local.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    context.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut context, &mut seen_entities, e);
             }
             if let Some(e) = global.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    context.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut context, &mut seen_entities, e);
             }
         }
 
@@ -2988,6 +3034,13 @@ impl SOTAQueryEngine {
         let mut context = hybrid_result?;
         let chunk_results = chunk_results?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         // Add direct chunks (deduplicated)
         let existing_chunk_ids: std::collections::HashSet<_> =
             context.chunks.iter().map(|c| c.id.clone()).collect();
@@ -3029,27 +3082,38 @@ impl SOTAQueryEngine {
                 tracing::warn!(
                     "BM25 retrieval requested but BM25 storage not configured, falling back to vector"
                 );
-                return match mode {
+                // Review CX-02-H2: the caller computed real embeddings for this
+                // case, so the vector path below searches with them; the entry
+                // says the request was answered by vector search.
+                let vector_context = match mode {
                     QueryMode::Local => {
                         self.query_local(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Global => {
                         self.query_global(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Hybrid => {
                         self.query_hybrid(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Mix => {
                         self.query_mix(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Naive => {
-                        self.query_naive(embeddings, tenant_id, workspace_id).await
+                        self.query_naive(embeddings, tenant_id, workspace_id)
+                            .await?
                     }
                 };
+                return Ok(self.record_fallen_leg(
+                    vector_context,
+                    "bm25",
+                    FALLBACK_KIND_VECTOR_SEARCH,
+                    REASON_NO_BM25_STORAGE,
+                    false,
+                ));
             }
         };
 
@@ -3120,7 +3184,11 @@ impl SOTAQueryEngine {
                 }
                 _ => QueryContext::new(),
             };
-            // Merge graph context (entities and relationships only)
+            // Merge graph context (entities and relationships only).
+            // Review FB-02-L1: the wrapper keeps BM25's chunks, not the graph
+            // leg's, so a merged `chunk_search` entry explains why that leg
+            // contributed no entities.
+            context.merge_markers_from(&graph_context);
             for entity in graph_context.entities {
                 context.add_entity(entity);
             }
@@ -3154,27 +3222,35 @@ impl SOTAQueryEngine {
                 tracing::warn!(
                     "Hybrid retrieval requested but BM25 storage not configured, falling back to vector"
                 );
-                return match mode {
+                let vector_context = match mode {
                     QueryMode::Local => {
                         self.query_local(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Global => {
                         self.query_global(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Hybrid => {
                         self.query_hybrid(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Mix => {
                         self.query_mix(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Naive => {
-                        self.query_naive(embeddings, tenant_id, workspace_id).await
+                        self.query_naive(embeddings, tenant_id, workspace_id)
+                            .await?
                     }
                 };
+                return Ok(self.record_fallen_leg(
+                    vector_context,
+                    "bm25",
+                    FALLBACK_KIND_VECTOR_SEARCH,
+                    REASON_NO_BM25_STORAGE,
+                    false,
+                ));
             }
         };
 
@@ -3248,15 +3324,19 @@ impl SOTAQueryEngine {
             self.config.max_chunks,
         );
 
+        // 4. Build final context with fused ranking
+        let mut context = QueryContext::new();
+
+        // Carry the vector legs' markers into the fused context (D-13), before
+        // the vector context's fields are moved out below.
+        context.merge_markers_from(&vector_context);
+
         // Build a map of existing chunk content from vector results
         let chunk_content: HashMap<String, crate::context::RetrievedChunk> = vector_context
             .chunks
             .into_iter()
             .map(|c| (c.id.clone(), c))
             .collect();
-
-        // 4. Build final context with fused ranking
-        let mut context = QueryContext::new();
 
         // Preserve entities and relationships from the vector/graph context
         for entity in vector_context.entities {
@@ -3549,6 +3629,13 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             .query_by_type(&embeddings.query, self.config.max_chunks * 2, "chunk", None)
             .await?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         for result in chunk_results
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3574,9 +3661,19 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
 
         // Step 1: Vector search with LOW-level keyword embedding
         // Use query_by_type for server-side metadata filtering (S3 Vectors).
+        let requested = self.config.max_entities * 3;
         let entity_vectors = vector_storage
-            .query_by_type(&embeddings.low_level, self.config.max_entities * 3, "entity", None)
+            .query_by_type(&embeddings.low_level, requested, "entity", None)
             .await?;
+
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = entity_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
         // Step 2.5: Build entity scores map
         let entity_scores: HashMap<String, f32> = entity_vectors
@@ -3609,79 +3706,85 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             .take(self.config.max_entities)
             .collect();
 
-        // OODA-231: When no entity vectors exist (workspace-isolated storage often only has chunks),
-        // fall back to popular entities from the graph, then continue to collect chunks.
-        // WHY: Early return skipped chunk collection, causing 0 sources in response.
+        // D-10, D-20: workspace-isolated storage often only has chunks. When no
+        // entity vector matched, answer from the chunks that match the RAW query
+        // (through this workspace's vector storage) and say so on this leg. The
+        // popular-entity fallback is gone, and nothing is looked up for the
+        // matched chunks' documents.
         if entity_ids.is_empty() {
-            tracing::debug!(
-                workspace_id = ?workspace_id,
-                "OODA-231: No entity vectors found, falling back to popular entities from graph"
+            let reason = typed_miss_reason(
+                REASON_NO_ENTITY_VECTORS,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+                entity_vectors.len(),
+                requested,
+                eligible_hits,
             );
-            // Populate context with popular entities from graph
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    None,
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
                 )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            let fallback_entity_ids: Vec<String> =
-                popular.iter().map(|(n, _)| n.id.clone()).collect();
+        // Step 4: Batch fetch nodes and degrees
+        let (nodes_map, degrees) = tokio::join!(
+            self.graph_storage.get_nodes_batch(&entity_ids),
+            self.graph_storage.node_degrees_batch(&entity_ids),
+        );
 
-            for (node, degree) in popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
+        let nodes_map = nodes_map?;
+        let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+
+        // Step 5: Build entity context
+        // WHY: Use entity_ids (Vec) for deterministic ordering, not HashMap iteration.
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = degrees.get(id).copied().unwrap_or(0);
+                let entity_score = entity_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
                 context.add_entity(entity);
             }
+        }
 
-            // Get edges for fallback entities
-            if !fallback_entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&fallback_entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel =
-                        build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                    context.add_relationship(rel);
-                }
-            }
-            // NOTE: Don't return early - continue to chunk collection below
-        } else {
-            // Step 4: Batch fetch nodes and degrees
-            let (nodes_map, degrees) = tokio::join!(
-                self.graph_storage.get_nodes_batch(&entity_ids),
-                self.graph_storage.node_degrees_batch(&entity_ids),
-            );
-
-            let nodes_map = nodes_map?;
-            let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
-
-            // Step 5: Build entity context
-            // WHY: Use entity_ids (Vec) for deterministic ordering, not HashMap iteration.
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = degrees.get(id).copied().unwrap_or(0);
-                    let entity_score = entity_scores.get(id).copied().unwrap_or(0.0);
-                    let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
-                    context.add_entity(entity);
-                }
-            }
-
-            // Step 6: Batch fetch edges
-            let edges = self
-                .graph_storage
-                .get_edges_for_nodes_batch(&entity_ids)
+        // Review FB-02-M2: matched hits that resolve to no graph node build no
+        // entity, so the leg still has nothing; fall through like a miss.
+        if context.entities.is_empty() {
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
+                )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+                true,
+            ));
+        }
 
-            for edge in edges.iter().take(self.config.max_relationships) {
-                let rel =
-                    build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                context.add_relationship(rel);
-            }
+        // Step 6: Batch fetch edges
+        let edges = self
+            .graph_storage
+            .get_edges_for_nodes_batch(&entity_ids)
+            .await?;
+
+        for edge in edges.iter().take(self.config.max_relationships) {
+            let rel = build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
+            context.add_relationship(rel);
         }
 
         // Step 7: Collect source_chunk_ids from entities and relationships
@@ -3762,19 +3865,28 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Step 1: Vector search with HIGH-level keyword embedding
-        let vector_results = vector_storage
-            .query(
-                &embeddings.high_level,
-                self.config.max_relationships * 3,
-                None,
-            )
+        // Step 1: TYPED vector search with HIGH-level keyword embedding, so
+        // chunk and entity vectors cannot crowd the relationships out of the
+        // candidate window (review CX-02-M1, FB-02-M4).
+        let requested = self.config.max_relationships * 3;
+        let relationship_vectors = vector_storage
+            .query_by_type(&embeddings.high_level, requested, "relationship", None)
             .await?;
 
-        // Step 2: Filter to relationship vectors only
-        let relationship_vectors = filter_by_type(vector_results.clone(), VectorType::Relationship);
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = relationship_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
-        // Step 3: Extract relationships from vector results
+        // D-18: an endpoint entity takes the maximum score of the relationships
+        // that reach it, instead of a placeholder.
+        let mut endpoint_scores: HashMap<String, f32> = HashMap::new();
+
+        // Step 2/3: Extract relationships from the typed vector results
         for result in relationship_vectors
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3803,6 +3915,12 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
                 .unwrap_or("");
 
             if !src_id.is_empty() && !tgt_id.is_empty() {
+                for endpoint in [src_id, tgt_id] {
+                    endpoint_scores
+                        .entry(endpoint.to_string())
+                        .and_modify(|s| *s = s.max(result.score))
+                        .or_insert(result.score);
+                }
                 let rel_key = format!("{}->{}:{}", src_id, tgt_id, rel_type);
                 if seen_relationships.insert(rel_key) {
                     let source_chunk_id = result
@@ -3844,62 +3962,46 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             }
         }
 
-        // Step 4: OODA-231: When no relationship vectors exist, fall back to popular entities
-        // WHY: Early return skipped chunk collection, causing 0 sources in response.
+        // Step 4: D-10, D-20: no relationship cleared the threshold, so answer
+        // from the chunks that match the RAW query (through this workspace's
+        // vector storage) and say so on this leg. The popular-entity fallback is
+        // gone.
         if entity_ids.is_empty() {
-            tracing::debug!(
-                workspace_id = ?workspace_id,
-                "OODA-231: No relationship vectors found, falling back to popular entities from graph"
+            let reason = typed_miss_reason(
+                REASON_NO_RELATIONSHIP_VECTORS,
+                REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE,
+                relationship_vectors.len(),
+                requested,
+                eligible_hits,
             );
-            // Populate context with popular entities from graph
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    None,
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
                 )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            for (node, degree) in &popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, *degree, 0.0);
+        // Step 5: Batch fetch entity nodes
+        let nodes_map = self.graph_storage.get_nodes_batch(&entity_ids).await?;
+
+        // WHY: Iterate entity_ids (Vec) for deterministic ordering instead of HashMap.
+        // HashMap iteration order is random, causing non-deterministic results.
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = self.graph_storage.node_degree(id).await?;
+                let score = endpoint_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, score);
                 context.add_entity(entity);
-                entity_ids.push(node.id.clone());
-            }
-
-            // Get edges for fallback entities
-            if !entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel_key = format!("{}->{}:{}", edge.source, edge.target, "RELATED_TO");
-                    if seen_relationships.insert(rel_key) {
-                        let rel = build_relationship_from_edge(
-                            &edge.source,
-                            &edge.target,
-                            &edge.properties,
-                        );
-                        context.add_relationship(rel);
-                    }
-                }
-            }
-            // NOTE: Don't return early - continue to chunk collection below
-        } else {
-            // Step 5: Batch fetch entity nodes
-            let nodes_map = self.graph_storage.get_nodes_batch(&entity_ids).await?;
-
-            // WHY: Iterate entity_ids (Vec) for deterministic ordering instead of HashMap.
-            // HashMap iteration order is random, causing non-deterministic results.
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = self.graph_storage.node_degree(id).await?;
-                    let entity = build_entity_from_node(id, &node.properties, degree, 0.5);
-                    context.add_entity(entity);
-                }
             }
         }
 
@@ -4010,6 +4112,12 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         // entity/relationship context. The old approach gave naive all slots first,
         // which could starve KG-derived chunks even when they were more relevant.
         let mut merged = QueryContext::new();
+
+        // Carry every leg's markers into the merged context, in leg order (D-13).
+        merged.merge_markers_from(&local_context);
+        merged.merge_markers_from(&global_context);
+        merged.merge_markers_from(&naive_context);
+
         let mut seen_chunks = std::collections::HashSet::new();
         let max_chunk_len = local_context
             .chunks
@@ -4036,22 +4144,19 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             }
         }
 
-        // Round-robin entities from local+global
-        let mut seen_entities = std::collections::HashSet::new();
+        // Round-robin entities from local+global. An entity both legs return
+        // keeps the HIGHER score (review CX-02-H1).
+        let mut seen_entities: HashMap<String, usize> = HashMap::new();
         let max_entity_len = local_context
             .entities
             .len()
             .max(global_context.entities.len());
         for i in 0..max_entity_len {
             if let Some(e) = local_context.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    merged.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut merged, &mut seen_entities, e);
             }
             if let Some(e) = global_context.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    merged.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut merged, &mut seen_entities, e);
             }
         }
 
