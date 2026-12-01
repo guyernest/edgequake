@@ -2036,3 +2036,433 @@ mod chunk_ranking_and_hybrid_tests {
         );
     }
 }
+
+// =============================================================================
+// Retrieval Correctness Tests (phase 221)
+//
+// These tests pin the engine rules that every instance inherits (D-14):
+//   - D-09: entities rank by similarity score, then degree
+//   - D-10 / D-20: a leg that builds no entity falls through to the naive chunk
+//     search on the RAW query embedding; the popular-entity fallback is gone
+//   - D-13: every fallback is recorded on the leg that fell back
+//   - D-18: a global relationship endpoint takes the maximum relationship score
+//   - D-11 / D-19: an empty truncated context skips answer generation
+//
+// Mock embedder note: `MockProvider`'s queue starts with one default
+// `[0.1; 1536]` vector. It is consumed by position 0 (the raw query) of the FIRST
+// `embed` call only. `add_embedding` fills positions 1 (high level) and 2 (low
+// level). A test that queries twice with one provider queues three vectors before
+// its second call; these tests build a fresh provider per query instead.
+// =============================================================================
+
+mod retrieval_correctness_tests {
+    use super::*;
+    use edgequake_query::context::{
+        FALLBACK_KIND_CHUNK_SEARCH, REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+        REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
+    };
+    use edgequake_query::{QueryContext, QueryResponse};
+
+    /// A 1536-dim vector with the given non-zero dimensions.
+    fn vec_with(dims: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![0.0_f32; 1536];
+        for (i, x) in dims {
+            v[*i] = *x;
+        }
+        v
+    }
+
+    /// Low-level (entity) query embedding: `[1, 0, ...]`.
+    fn low() -> Vec<f32> {
+        vec_with(&[(0, 1.0)])
+    }
+
+    /// High-level (relationship) query embedding: `[0, 1, 0, ...]`.
+    fn high() -> Vec<f32> {
+        vec_with(&[(1, 1.0)])
+    }
+
+    /// The mock provider's default embedding, which is the RAW query embedding
+    /// (position 0 of the first `embed` call). A chunk stored with this vector
+    /// has cosine 1.0 with the raw query and about 0.026 with `low()`/`high()`.
+    fn raw_query_vec() -> Vec<f32> {
+        vec![0.1_f32; 1536]
+    }
+
+    /// A vector orthogonal to `low()`, `high()` and nearly orthogonal to the raw
+    /// query (cosine about 0.026, below the default `min_score` of 0.1).
+    fn far_vec() -> Vec<f32> {
+        vec_with(&[(7, 1.0)])
+    }
+
+    fn config() -> SOTAQueryConfig {
+        SOTAQueryConfig {
+            use_keyword_extraction: false,
+            use_adaptive_mode: false,
+            enable_rerank: false,
+            ..Default::default()
+        }
+    }
+
+    /// A provider whose embed positions are `[raw (default), high, low]`.
+    async fn provider() -> Arc<MockProvider> {
+        let p = Arc::new(MockProvider::new());
+        p.add_embedding(high()).await;
+        p.add_embedding(low()).await;
+        p
+    }
+
+    fn new_vs() -> Arc<MemoryVectorStorage> {
+        Arc::new(MemoryVectorStorage::new("test", 1536))
+    }
+
+    fn new_gs() -> Arc<MemoryGraphStorage> {
+        Arc::new(MemoryGraphStorage::new("test"))
+    }
+
+    fn engine(
+        cfg: SOTAQueryConfig,
+        vs: &Arc<MemoryVectorStorage>,
+        gs: &Arc<MemoryGraphStorage>,
+        provider: &Arc<MockProvider>,
+    ) -> SOTAQueryEngine {
+        SOTAQueryEngine::with_mock_keywords(
+            cfg,
+            vs.clone(),
+            gs.clone(),
+            provider.clone(),
+            provider.clone(),
+        )
+    }
+
+    async fn put_entity_vec(
+        vs: &MemoryVectorStorage,
+        name: &str,
+        vector: Vec<f32>,
+        tenant: Option<&str>,
+    ) {
+        let mut meta = json!({
+            "type": "entity",
+            "entity_name": name,
+            "entity_type": "CONCEPT",
+            "description": format!("{name} description"),
+        });
+        if let Some(t) = tenant {
+            meta["tenant_id"] = json!(t);
+        }
+        vs.upsert(&[(format!("vec-{name}"), vector, meta)])
+            .await
+            .unwrap();
+    }
+
+    async fn put_chunk(vs: &MemoryVectorStorage, id: &str, vector: Vec<f32>, content: &str) {
+        vs.upsert(&[(
+            id.to_string(),
+            vector,
+            json!({"type": "chunk", "content": content, "document_id": "doc-1"}),
+        )])
+        .await
+        .unwrap();
+    }
+
+    async fn put_node(gs: &MemoryGraphStorage, name: &str) {
+        gs.upsert_node(
+            name,
+            [
+                ("entity_type".to_string(), json!("CONCEPT")),
+                (
+                    "description".to_string(),
+                    json!(format!("{name} description")),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn put_edge(gs: &MemoryGraphStorage, a: &str, b: &str) {
+        gs.upsert_edge(
+            a,
+            b,
+            [("relation_type".to_string(), json!("RELATED_TO"))]
+                .into_iter()
+                .collect(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Six hub nodes of 7 edges each (plus the 7 leaves they connect to).
+    async fn put_hubs(gs: &MemoryGraphStorage) {
+        for l in 0..7 {
+            put_node(gs, &format!("LEAF{l}")).await;
+        }
+        for h in 0..6 {
+            let hub = format!("HUB{h}");
+            put_node(gs, &hub).await;
+            for l in 0..7 {
+                put_edge(gs, &hub, &format!("LEAF{l}")).await;
+            }
+        }
+    }
+
+    fn chunk_ids(ctx: &QueryContext) -> Vec<String> {
+        ctx.chunks.iter().map(|c| c.id.clone()).collect()
+    }
+
+    fn entity_names(ctx: &QueryContext) -> Vec<String> {
+        ctx.entities.iter().map(|e| e.name.clone()).collect()
+    }
+
+    fn entry(leg: &str, kind: &str, reason: &str) -> serde_json::Value {
+        json!({"leg": leg, "kind": kind, "reason": reason})
+    }
+
+    async fn run(engine: &SOTAQueryEngine, mode: QueryMode) -> QueryResponse {
+        engine
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(mode)
+                    .context_only(),
+            )
+            .await
+            .unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // Task 1: local fall-through and score-then-degree ranking
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn local_miss_falls_through_to_raw_query_chunk_search() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // The only entity vector is orthogonal to the low-level embedding.
+        put_entity_vec(&vs, "ENT1", far_vec(), None).await;
+        // The chunk matches the RAW query (cosine 1.0) but not the low-level
+        // embedding (about 0.026): a fall-through that reused the keyword
+        // embedding would miss it.
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        put_node(&gs, "ENT1").await;
+        put_hubs(&gs).await;
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+
+        assert!(response.context.entities.is_empty(), "no popular hubs");
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE
+            )]
+        );
+        assert!(response.context.entities.iter().all(|e| e.score > 0.0));
+    }
+
+    #[tokio::test]
+    async fn local_with_no_entity_vectors_reports_no_entity_vectors() {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        put_hubs(&gs).await;
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+
+        assert!(response.context.entities.is_empty());
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_ENTITY_VECTORS
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_ranks_by_score_then_degree() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // LEAF: cosine 0.95 with low(), 1 edge. THIRD: the same vector (exact
+        // same score), 3 edges. HUB: cosine 0.3, 8 edges.
+        let leaf_vec = vec_with(&[(0, 0.95), (1, 0.312_249_9)]);
+        let hub_vec = vec_with(&[(0, 0.3), (1, 0.953_939_2)]);
+        put_entity_vec(&vs, "LEAF", leaf_vec.clone(), None).await;
+        put_entity_vec(&vs, "THIRD", leaf_vec, None).await;
+        put_entity_vec(&vs, "HUB", hub_vec, None).await;
+        for n in ["LEAF", "THIRD", "HUB"] {
+            put_node(&gs, n).await;
+        }
+        for i in 0..9 {
+            put_node(&gs, &format!("N{i}")).await;
+        }
+        put_edge(&gs, "LEAF", "N0").await;
+        for i in 1..=3 {
+            put_edge(&gs, "THIRD", &format!("N{i}")).await;
+        }
+        for i in 1..=8 {
+            put_edge(&gs, "HUB", &format!("N{i}")).await;
+        }
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+
+        // D-09: score first (LEAF and THIRD beat HUB), degree breaks the tie
+        // between LEAF and THIRD. At 70a6fcae the order was HUB, THIRD, LEAF.
+        assert_eq!(
+            entity_names(&response.context),
+            vec!["THIRD", "LEAF", "HUB"]
+        );
+        assert!(response.context.fallback_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_hits_without_graph_nodes_fall_through() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // The entity vector is aligned with low(), but names no graph node.
+        put_entity_vec(&vs, "GHOST", low(), None).await;
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        put_hubs(&gs).await;
+        let p = provider().await;
+
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+
+        assert!(response.context.entities.is_empty());
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(
+            response.context.fallback_entries(),
+            vec![entry(
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES
+            )]
+        );
+    }
+
+    async fn local_reason_for(
+        entities: Vec<(&str, Vec<f32>, &str)>,
+        cfg: SOTAQueryConfig,
+    ) -> String {
+        let vs = new_vs();
+        let gs = new_gs();
+        for (name, vector, tenant) in entities {
+            put_entity_vec(&vs, name, vector, Some(tenant)).await;
+        }
+        let p = provider().await;
+        let response = engine(cfg, &vs, &gs, &p)
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Local)
+                    .with_tenant_id("tenant-a")
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+        let entries = response.context.fallback_entries();
+        assert_eq!(entries.len(), 1, "one local entry: {entries:?}");
+        entries[0]["reason"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn local_reason_never_reflects_another_tenants_vectors() {
+        // An empty store and a store holding only another tenant's entity
+        // vectors (fewer than max_entities * 3) read the same.
+        let empty = local_reason_for(vec![], config()).await;
+        let other_tenant = local_reason_for(vec![("THEIRS", low(), "tenant-b")], config()).await;
+        assert_eq!(empty, REASON_NO_ENTITY_VECTORS);
+        assert_eq!(other_tenant, REASON_NO_ENTITY_VECTORS);
+
+        // A window FILLED by another tenant's records (max_entities 2 means 6
+        // requested, 6 returned) reads as a below-threshold miss, which is also
+        // what this tenant's own all-below-threshold store reads.
+        let mut small = config();
+        small.max_entities = 2;
+        let crowded: Vec<(String, Vec<f32>, &str)> = (0..6)
+            .map(|i| (format!("THEIRS{i}"), low(), "tenant-b"))
+            .collect();
+        let crowded_ref: Vec<(&str, Vec<f32>, &str)> = crowded
+            .iter()
+            .map(|(n, v, t)| (n.as_str(), v.clone(), *t))
+            .collect();
+        let crowded_reason = local_reason_for(crowded_ref, small).await;
+        let own_below = local_reason_for(vec![("MINE", far_vec(), "tenant-a")], config()).await;
+        assert_eq!(crowded_reason, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE);
+        assert_eq!(own_below, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE);
+    }
+
+    #[tokio::test]
+    async fn entity_at_exactly_min_score_is_matched() {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_entity_vec(&vs, "ALIGNED", vec_with(&[(0, 0.6), (1, 0.8)]), None).await;
+        put_node(&gs, "ALIGNED").await;
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+
+        // First query: read the aligned entity's exact score.
+        let p = provider().await;
+        let first = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+        assert_eq!(entity_names(&first.context), vec!["ALIGNED"]);
+        let score = first.context.entities[0].score;
+        assert!(score > 0.5 && score < 0.7, "cosine 0.6, got {score}");
+
+        // min_score exactly equal to that score: matched (>=).
+        let mut at = config();
+        at.min_score = score;
+        let p = provider().await;
+        let matched = run(&engine(at, &vs, &gs, &p), QueryMode::Local).await;
+        assert_eq!(entity_names(&matched.context), vec!["ALIGNED"]);
+        assert!(matched.context.fallback_entries().is_empty());
+
+        // One ulp above: the leg falls through.
+        let mut above = config();
+        above.min_score = f32::from_bits(score.to_bits() + 1);
+        let p = provider().await;
+        let missed = run(&engine(above, &vs, &gs, &p), QueryMode::Local).await;
+        assert!(missed.context.entities.is_empty());
+        assert_eq!(
+            missed.context.fallback_entries(),
+            vec![entry(
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_score_and_degree_keep_retrieval_order() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // Five entities with identical vectors (identical score) and identical
+        // degree (one private neighbour each).
+        for i in 0..5 {
+            let name = format!("TWIN{i}");
+            put_entity_vec(&vs, &name, low(), None).await;
+            put_node(&gs, &name).await;
+            put_node(&gs, &format!("PEER{i}")).await;
+            put_edge(&gs, &name, &format!("PEER{i}")).await;
+        }
+
+        // The vector search's own order for these ties (stable for one store).
+        let retrieval_order: Vec<String> = vs
+            .query_by_type(&low(), 180, "entity", None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.metadata["entity_name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(retrieval_order.len(), 5);
+
+        let p = provider().await;
+        let response = run(&engine(config(), &vs, &gs, &p), QueryMode::Local).await;
+        assert_eq!(entity_names(&response.context), retrieval_order);
+    }
+}

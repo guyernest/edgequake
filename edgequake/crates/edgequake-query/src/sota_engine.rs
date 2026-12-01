@@ -75,7 +75,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::context::{QueryContext, RetrievedRelationship};
+use crate::context::{
+    QueryContext, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
+    REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+    REASON_NO_ENTITY_VECTORS,
+};
 use crate::error::{QueryError, Result};
 use crate::helpers::{
     build_chunk_from_result, build_entity_from_node, build_relationship_from_edge,
@@ -248,6 +252,30 @@ impl QueryEmbeddings {
             high_level: embedding.clone(),
             low_level: embedding,
         }
+    }
+}
+
+/// Pick the reason code for a typed vector search that built nothing.
+///
+/// Reason rule (review CX-02-M1), used by every leg: a leg's typed search
+/// returns `hits`; `eligible` are the hits that pass the tenant filter (before
+/// the score filter). When nothing is built the reason is the `no_vectors` code
+/// only when `eligible` is empty AND `hits` is smaller than the number
+/// requested, which means the index holds no tenant-visible vector of that
+/// type. Otherwise it is the `below_threshold` code, which also covers a
+/// candidate window filled by another tenant's records, so a reason never
+/// changes because of, and never reveals, another tenant's records.
+fn typed_miss_reason(
+    no_vectors: &'static str,
+    below_threshold: &'static str,
+    hits: usize,
+    requested: usize,
+    eligible: usize,
+) -> &'static str {
+    if eligible == 0 && hits < requested {
+        no_vectors
+    } else {
+        below_threshold
     }
 }
 
@@ -502,19 +530,30 @@ impl SOTAQueryEngine {
         }
     }
 
-    /// Sort entities by degree (descending) for importance-based ranking.
+    /// Sort entities by similarity score (descending), then degree (descending).
     ///
-    /// High-degree entities are more connected in the knowledge graph
-    /// and typically represent more important/central concepts.
+    /// D-09: the score says how well the entity matches THIS query; the degree
+    /// only says how connected it is. Degree used to come first, which put the
+    /// graph's best-connected hubs ahead of the entity the query matched. Degree
+    /// now breaks ties between equal scores; equal score and degree keep the
+    /// retrieval order (the sort is stable).
+    ///
+    /// `total_cmp` is used so an unexpected NaN cannot panic the sort; every leg
+    /// admits only scores `>= min_score`, and a NaN comparison is false, so no
+    /// non-finite score reaches this sort in practice.
+    ///
+    /// The method name is kept: it is called from eight query paths.
     fn sort_entities_by_degree(&self, entities: &mut [crate::context::RetrievedEntity]) {
         entities.sort_by(|a, b| {
-            // Sort by degree descending (higher degree = more important)
-            b.degree.cmp(&a.degree)
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.degree.cmp(&a.degree))
         });
         tracing::debug!(
             entity_count = entities.len(),
+            top_score = entities.first().map(|e| e.score).unwrap_or(0.0),
             top_degree = entities.first().map(|e| e.degree).unwrap_or(0),
-            "Sorted entities by degree"
+            "Sorted entities by score, then degree"
         );
     }
 
@@ -2411,10 +2450,21 @@ impl SOTAQueryEngine {
         // Step 1: Vector search with LOW-level keyword embedding
         // This finds entities relevant to specific terms.
         // Use query_by_type for server-side metadata filtering (S3 Vectors).
+        let requested = self.config.max_entities * 3;
         let entity_vectors = self
             .vector_storage
-            .query_by_type(&embeddings.low_level, self.config.max_entities * 3, "entity", None)
+            .query_by_type(&embeddings.low_level, requested, "entity", None)
             .await?;
+
+        // Tenant-eligible hits, before the score filter: the basis of the
+        // fallback reason (see `typed_miss_reason`) and of `candidates_seen`.
+        let eligible_hits = entity_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
         // Step 2.5: Build entity scores map to preserve vector similarity scores
         let entity_scores: HashMap<String, f32> = entity_vectors
@@ -2449,8 +2499,26 @@ impl SOTAQueryEngine {
             .collect();
 
         if entity_ids.is_empty() {
-            // Fallback to popular entities
-            return self.fallback_to_popular(tenant_id, workspace_id).await;
+            // D-10, D-20: no entity matched, so answer from the chunks that
+            // match the RAW query. The popular-entity fallback is gone: it put
+            // the graph's best-connected hubs in front of an unrelated query.
+            let reason = typed_miss_reason(
+                REASON_NO_ENTITY_VECTORS,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+                entity_vectors.len(),
+                requested,
+                eligible_hits,
+            );
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
         }
 
         // Step 4: Batch fetch nodes and degrees (LightRAG optimization)
@@ -2489,6 +2557,21 @@ impl SOTAQueryEngine {
                 let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
                 context.add_entity(entity);
             }
+        }
+
+        // Review FB-02-M2: matched hits that resolve to no graph node build no
+        // entity, so the leg still has nothing; fall through like a miss.
+        if context.entities.is_empty() {
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+                true,
+            ));
         }
 
         // Step 6: Batch fetch edges for these entities
@@ -3243,6 +3326,13 @@ impl SOTAQueryEngine {
             .query_by_type(&embeddings.query, self.config.max_chunks * 2, "chunk", None)
             .await?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         for result in chunk_results
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3255,46 +3345,33 @@ impl SOTAQueryEngine {
         Ok(context)
     }
 
-    /// Fallback to popular entities when no vector matches.
-    async fn fallback_to_popular(
+    /// Mark a retrieval leg that fell back and log it.
+    ///
+    /// D-13: the entry is recorded on the leg that fell back, so a merged
+    /// context says which leg it was. `saw_candidates` carries the leg's own
+    /// tenant-eligible candidates (before the score filter) onto the context
+    /// the fall-through returned. The log line carries leg, kind, reason and
+    /// min_score only: never ids and never query text.
+    fn record_fallen_leg(
         &self,
-        tenant_id: Option<String>,
-        workspace_id: Option<String>,
-    ) -> Result<QueryContext> {
-        let mut context = QueryContext::new();
-
-        let popular = self
-            .graph_storage
-            .get_popular_nodes_with_degree(
-                self.config.max_entities,
-                None,
-                None,
-                tenant_id.as_deref(),
-                workspace_id.as_deref(),
-            )
-            .await?;
-
-        let entity_ids: Vec<String> = popular.iter().map(|(n, _)| n.id.clone()).collect();
-
-        for (node, degree) in popular {
-            let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
-            context.add_entity(entity);
+        mut context: QueryContext,
+        leg: &'static str,
+        kind: &'static str,
+        reason: &'static str,
+        saw_candidates: bool,
+    ) -> QueryContext {
+        context.record_fallback(leg, kind, reason);
+        if saw_candidates {
+            context.note_candidates_seen();
         }
-
-        // Get edges
-        if !entity_ids.is_empty() {
-            let edges = self
-                .graph_storage
-                .get_edges_for_nodes_batch(&entity_ids)
-                .await?;
-            for edge in edges.iter().take(self.config.max_relationships) {
-                let rel =
-                    build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                context.add_relationship(rel);
-            }
-        }
-
-        Ok(context)
+        tracing::info!(
+            leg = leg,
+            kind = kind,
+            reason = reason,
+            min_score = self.config.min_score,
+            "retrieval leg fell back"
+        );
+        context
     }
 
     /// Check if metadata matches tenant filter.
