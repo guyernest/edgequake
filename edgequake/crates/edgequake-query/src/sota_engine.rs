@@ -77,8 +77,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{
     QueryContext, RetrievedEntity, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
-    FALLBACK_KIND_VECTOR_SEARCH, REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_BM25_STORAGE,
-    REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
+    FALLBACK_KIND_VECTOR_SEARCH, NO_EVIDENCE_BELOW_MIN_SCORE, NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED,
+    NO_EVIDENCE_NO_CANDIDATES, NO_RELEVANT_CONTEXT_ANSWER, REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+    REASON_NO_BM25_STORAGE, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
     REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE, REASON_NO_RELATIONSHIP_VECTORS,
 };
 use crate::error::{QueryError, Result};
@@ -430,7 +431,13 @@ impl SOTAQueryEngine {
         keywords: &ExtractedKeywords,
         request: &crate::engine::QueryRequest,
     ) -> crate::engine::QueryResponse {
-        let quality = if !answer.is_empty() && !request.context_only && !request.prompt_only {
+        // D-11: a context marked "no relevant context" carries the fixed answer,
+        // which is not an answer to score against evidence.
+        let quality = if !answer.is_empty()
+            && !request.context_only
+            && !request.prompt_only
+            && context.no_relevant_context_code().is_none()
+        {
             Some(crate::quality::AnswerQuality::compute(&context, &answer))
         } else {
             None
@@ -941,7 +948,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -955,8 +965,14 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer (if not context-only)
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1161,7 +1177,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1175,8 +1194,14 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1371,7 +1396,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1385,8 +1413,14 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1568,7 +1602,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1582,8 +1619,14 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer using OVERRIDE LLM or default
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1745,7 +1788,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1759,15 +1805,16 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
-        // Step 6: Handle empty context
-        if final_context.is_empty() {
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
+        // Step 6: Handle empty context (D-11: the context is marked by the gate)
+        if gated {
             return Ok((
                 final_context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -1962,7 +2009,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1976,8 +2026,14 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer using OVERRIDE LLM provider
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -2113,7 +2169,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -2127,11 +2186,15 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
-        // Step 6: Handle empty context
-        if final_context.is_empty() {
-            return Ok(futures::stream::once(async {
-                Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-            }).boxed());
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
+        // Step 6: Handle empty context (D-11)
+        if gated {
+            return Ok(
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
+            );
         }
 
         // Step 7: Build prompt and stream response
@@ -2193,15 +2256,12 @@ impl SOTAQueryEngine {
         // Step 1: Get context (this handles keywords, mode selection, retrieval, truncation)
         let (context, mode) = self.get_context(&request).await?;
 
-        // Step 2: Handle empty context
+        // Step 2: Handle empty context (D-11: `get_context` marked it already)
         if context.is_empty() {
             return Ok((
                 context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -2271,15 +2331,12 @@ impl SOTAQueryEngine {
         // Step 1: Get context (this handles keywords, mode selection, retrieval, truncation)
         let (context, mode) = self.get_context(&request).await?;
 
-        // Step 2: Handle empty context
+        // Step 2: Handle empty context (D-11: `get_context` marked it already)
         if context.is_empty() {
             return Ok((
                 context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -2432,7 +2489,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -2445,6 +2505,10 @@ impl SOTAQueryEngine {
         final_context.entities = truncated_entities;
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
+
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         Ok((final_context, mode))
     }
@@ -3454,6 +3518,90 @@ impl SOTAQueryEngine {
         context
     }
 
+    /// Chunk token budget of the truncation config (total minus the entity and
+    /// relationship budgets), the same figure `balance_context` applies.
+    fn chunk_token_budget(&self) -> usize {
+        self.config
+            .truncation
+            .max_total_tokens
+            .saturating_sub(self.config.truncation.max_entity_tokens)
+            .saturating_sub(self.config.truncation.max_relation_tokens)
+    }
+
+    /// No-evidence gate (D-11, D-19).
+    ///
+    /// Call it with the context AFTER `balance_context` and with
+    /// `retrieved_had_evidence` taken BEFORE it. Returns true, and marks the
+    /// context, when the truncated context holds no entity, relationship or
+    /// chunk. The code is decided from what happened before truncation:
+    ///
+    /// - `context_budget_exhausted`: retrieval found evidence and the token
+    ///   budget removed all of it. An instance configuration problem, logged at
+    ///   `warn`, and never reported as "nothing was found".
+    /// - `no_candidates`: no search returned a tenant-eligible candidate of the
+    ///   types this mode reads, so no threshold is involved.
+    /// - `no_evidence_at_or_above_min_score`: candidates existed, none scored
+    ///   at or above the threshold.
+    fn apply_evidence_gate(&self, ctx: &mut QueryContext, retrieved_had_evidence: bool) -> bool {
+        if !ctx.is_empty() {
+            return false;
+        }
+
+        let min_score = self.config.min_score;
+        if retrieved_had_evidence {
+            let reason = format!(
+                "evidence was retrieved but none of it fit the context token budget \
+                 (total {}, chunks {}); raise the instance's [query] token budgets",
+                self.config.truncation.max_total_tokens,
+                self.chunk_token_budget()
+            );
+            tracing::warn!(
+                code = NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED, &reason);
+        } else if !ctx.candidates_seen() {
+            tracing::info!(
+                code = NO_EVIDENCE_NO_CANDIDATES,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(
+                NO_EVIDENCE_NO_CANDIDATES,
+                "no searchable vector of the types this mode reads was returned for this query",
+            );
+        } else {
+            let reason = format!(
+                "no entity, relationship or chunk scored at or above the similarity threshold {}",
+                min_score
+            );
+            tracing::info!(
+                code = NO_EVIDENCE_BELOW_MIN_SCORE,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(NO_EVIDENCE_BELOW_MIN_SCORE, &reason);
+        }
+        true
+    }
+
+    /// The answer for a gated (empty) context: `""` under context_only, the
+    /// prompt under prompt_only, otherwise the fixed sentence (D-12, D-19).
+    fn no_evidence_answer(
+        &self,
+        request: &crate::engine::QueryRequest,
+        ctx: &QueryContext,
+    ) -> String {
+        if request.context_only {
+            String::new()
+        } else if request.prompt_only {
+            self.build_prompt(&request.query, ctx)
+        } else {
+            NO_RELEVANT_CONTEXT_ANSWER.to_string()
+        }
+    }
+
     /// Check if metadata matches tenant filter.
     fn matches_tenant_filter(
         &self,
@@ -3522,7 +3670,7 @@ impl SOTAQueryEngine {
     /// "no information found."
     fn build_prompt(&self, query: &str, context: &QueryContext) -> String {
         if context.is_empty() {
-            return "I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string();
+            return NO_RELEVANT_CONTEXT_ANSWER.to_string();
         }
 
         let context_text = context.to_context_string();
@@ -3573,10 +3721,7 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         llm_override: Option<&Arc<dyn crate::LLMProvider>>,
     ) -> Result<(String, usize)> {
         if context.is_empty() {
-            return Ok((
-                "I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string(),
-                0,
-            ));
+            return Ok((NO_RELEVANT_CONTEXT_ANSWER.to_string(), 0));
         }
 
         let prompt = self.build_prompt(query, context);

@@ -2945,4 +2945,259 @@ mod retrieval_correctness_tests {
             )]
         );
     }
+
+    // -------------------------------------------------------------------------
+    // Task 3: the no-evidence gate in every generating path
+    // -------------------------------------------------------------------------
+
+    use edgequake_query::context::{
+        NO_EVIDENCE_BELOW_MIN_SCORE, NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED,
+        NO_EVIDENCE_NO_CANDIDATES, NO_RELEVANT_CONTEXT_ANSWER,
+    };
+    use edgequake_query::TruncationConfig;
+    use futures::StreamExt;
+
+    const SENTINEL: &str = "GENERATION-RAN";
+
+    /// Every vector stays below `min_score` for every embedding the query makes:
+    /// entities and relationships are orthogonal, the chunk is nearly orthogonal
+    /// to the raw query. Hubs in the graph prove no popular entity is used.
+    async fn nothing_matches_fixture() -> (Arc<MemoryVectorStorage>, Arc<MemoryGraphStorage>) {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_hubs(&gs).await;
+        put_node(&gs, "ENT").await;
+        put_entity_vec(&vs, "ENT", far_vec(), None).await;
+        put_relationship_vec(&vs, "rel-1", far_vec(), "HUB0", "LEAF0", None).await;
+        put_chunk(&vs, "chunk-far", far_vec(), "unrelated chunk").await;
+        (vs, gs)
+    }
+
+    async fn queued_provider() -> Arc<MockProvider> {
+        let p = provider().await;
+        p.add_response(SENTINEL).await;
+        p
+    }
+
+    #[tokio::test]
+    async fn nothing_above_threshold_skips_generation() {
+        let (vs, gs) = nothing_matches_fixture().await;
+        let p = queued_provider().await;
+        let eng = engine(config(), &vs, &gs, &p);
+
+        let response = eng
+            .query(QueryRequest::new("what is it").with_mode(QueryMode::Hybrid))
+            .await
+            .unwrap();
+
+        assert_eq!(response.answer, NO_RELEVANT_CONTEXT_ANSWER);
+        assert_ne!(response.answer, SENTINEL);
+        assert_eq!(response.stats.generated_tokens, 0);
+        assert!(response.quality.is_none());
+        assert!(response.context.is_empty());
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_BELOW_MIN_SCORE)
+        );
+        let reason = response.context.no_relevant_context_reason().unwrap();
+        assert!(
+            reason.contains("0.1"),
+            "reason names the threshold: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncation_emptied_context_reports_budget_exhausted() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // One matched chunk whose content (about 500 tokens) exceeds the chunk
+        // budget of 100 - 40 - 40 = 20 tokens.
+        let big = "lighthouse ".repeat(200);
+        put_chunk(&vs, "chunk-big", raw_query_vec(), &big).await;
+        let mut cfg = config();
+        cfg.truncation = TruncationConfig {
+            max_entity_tokens: 40,
+            max_relation_tokens: 40,
+            max_total_tokens: 100,
+        };
+        let p = queued_provider().await;
+
+        let response = engine(cfg, &vs, &gs, &p)
+            .query(QueryRequest::new("what is it").with_mode(QueryMode::Naive))
+            .await
+            .unwrap();
+
+        assert_eq!(response.answer, NO_RELEVANT_CONTEXT_ANSWER);
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED)
+        );
+        let reason = response.context.no_relevant_context_reason().unwrap();
+        assert!(reason.contains("100"), "total budget named: {reason}");
+        assert!(reason.contains("20"), "chunk budget named: {reason}");
+        assert!(
+            !reason.contains("similarity threshold"),
+            "never a threshold miss: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_vectors_of_searched_types_reports_no_candidates() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // Entity vectors only; Naive searches chunks, so it finds no candidate.
+        put_entity_vec(&vs, "ENT", low(), None).await;
+        let p = queued_provider().await;
+
+        let response = engine(config(), &vs, &gs, &p)
+            .query(QueryRequest::new("what is it").with_mode(QueryMode::Naive))
+            .await
+            .unwrap();
+
+        assert_eq!(response.answer, NO_RELEVANT_CONTEXT_ANSWER);
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_NO_CANDIDATES)
+        );
+        let reason = response.context.no_relevant_context_reason().unwrap();
+        assert!(!reason.contains("threshold"), "{reason}");
+        assert!(!reason.contains("0.1"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn single_chunk_at_exactly_min_score_is_evidence() {
+        let vs = new_vs();
+        let gs = new_gs();
+        // Cosine about 0.0255 with the uniform raw-query embedding (one
+        // non-zero dimension), so default min_score 0.1 would miss it.
+        put_chunk(&vs, "chunk-edge", vec_with(&[(0, 1.0)]), "edge chunk").await;
+
+        // First query with a permissive threshold reads the chunk's exact score.
+        let mut permissive = config();
+        permissive.min_score = 0.0;
+        let p = queued_provider().await;
+        let first = engine(permissive, &vs, &gs, &p)
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Naive)
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunk_ids(&first.context), vec!["chunk-edge"]);
+        let score = first.context.chunks[0].score;
+
+        let mut at = config();
+        at.min_score = score;
+        let p = queued_provider().await;
+        let response = engine(at, &vs, &gs, &p)
+            .query(QueryRequest::new("what is it").with_mode(QueryMode::Naive))
+            .await
+            .unwrap();
+
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-edge"]);
+        assert!(response.context.no_relevant_context_code().is_none());
+        assert_eq!(response.answer, SENTINEL);
+    }
+
+    #[tokio::test]
+    async fn nothing_above_threshold_under_context_only_keeps_an_empty_answer() {
+        let (vs, gs) = nothing_matches_fixture().await;
+        let p = queued_provider().await;
+
+        let response = engine(config(), &vs, &gs, &p)
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Hybrid)
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.answer, "");
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_BELOW_MIN_SCORE)
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_above_threshold_under_prompt_only_returns_the_prompt() {
+        let (vs, gs) = nothing_matches_fixture().await;
+        let p = queued_provider().await;
+
+        let response = engine(config(), &vs, &gs, &p)
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Hybrid)
+                    .prompt_only(),
+            )
+            .await
+            .unwrap();
+
+        assert!(!response.answer.is_empty());
+        assert!(response.answer.contains(NO_RELEVANT_CONTEXT_ANSWER));
+        assert_ne!(response.answer, SENTINEL);
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_BELOW_MIN_SCORE)
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_present_still_generates() {
+        let vs = new_vs();
+        let gs = new_gs();
+        put_chunk(&vs, "chunk-raw", raw_query_vec(), "raw query chunk").await;
+        let p = queued_provider().await;
+
+        let response = engine(config(), &vs, &gs, &p)
+            .query(QueryRequest::new("what is it").with_mode(QueryMode::Naive))
+            .await
+            .unwrap();
+
+        assert_eq!(chunk_ids(&response.context), vec!["chunk-raw"]);
+        assert_eq!(response.answer, SENTINEL);
+        assert!(response.context.no_relevant_context_code().is_none());
+    }
+
+    #[tokio::test]
+    async fn full_config_path_is_gated() {
+        let (vs, gs) = nothing_matches_fixture().await;
+        let p = queued_provider().await;
+        let eng = engine(config(), &vs, &gs, &p);
+        let embedding: Arc<dyn EmbeddingProvider> = p.clone();
+        let storage: Arc<dyn VectorStorage> = vs.clone();
+
+        let response = eng
+            .query_with_full_config(
+                QueryRequest::new("what is it").with_mode(QueryMode::Hybrid),
+                embedding,
+                storage,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.answer, NO_RELEVANT_CONTEXT_ANSWER);
+        assert_eq!(response.stats.generated_tokens, 0);
+        assert_eq!(
+            response.context.no_relevant_context_code(),
+            Some(NO_EVIDENCE_BELOW_MIN_SCORE)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_on_empty_context_yields_the_fixed_answer() {
+        let (vs, gs) = nothing_matches_fixture().await;
+        let p = queued_provider().await;
+
+        let stream = engine(config(), &vs, &gs, &p)
+            .query_stream(QueryRequest::new("what is it").with_mode(QueryMode::Hybrid))
+            .await
+            .unwrap();
+        let parts: Vec<String> = stream.map(|r| r.unwrap()).collect().await;
+
+        assert_eq!(parts, vec![NO_RELEVANT_CONTEXT_ANSWER.to_string()]);
+    }
 }
