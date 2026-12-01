@@ -77,9 +77,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::context::{
     QueryContext, RetrievedEntity, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
-    FALLBACK_KIND_VECTOR_SEARCH, NO_EVIDENCE_BELOW_MIN_SCORE, NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED,
-    NO_EVIDENCE_NO_CANDIDATES, NO_RELEVANT_CONTEXT_ANSWER, REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
-    REASON_NO_BM25_STORAGE, REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
+    FALLBACK_KIND_VECTOR_SEARCH, METADATA_MODE_SELECTION, NO_EVIDENCE_BELOW_MIN_SCORE,
+    NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED, NO_EVIDENCE_NO_CANDIDATES, NO_RELEVANT_CONTEXT_ANSWER,
+    REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_BM25_STORAGE,
+    REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
     REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE, REASON_NO_RELATIONSHIP_VECTORS,
 };
 use crate::error::{QueryError, Result};
@@ -147,6 +148,37 @@ pub struct SOTAQueryConfig {
     /// Enable chunk content hydration from KV storage.
     /// When true, chunks with empty content are backfilled from KV.
     pub enable_chunk_content: bool,
+
+    /// The query modes the loaded index can serve (221, D-06, D-07).
+    ///
+    /// Every mode-selection path (explicit request, adaptive intent, configured
+    /// default) is checked against this set by `select_mode`. Use
+    /// [`SOTAQueryConfig::effective_available_modes`] to read it: that adds the
+    /// Naive floor. Missing from older serialized configs: defaults to every mode.
+    #[serde(default = "default_available_modes")]
+    pub available_modes: Vec<QueryMode>,
+}
+
+/// Serde default for [`SOTAQueryConfig::available_modes`]: every mode.
+fn default_available_modes() -> Vec<QueryMode> {
+    QueryMode::all()
+}
+
+impl SOTAQueryConfig {
+    /// The available modes the engine actually selects from: the configured set
+    /// plus Naive, in `QueryMode::all()` order, without duplicates.
+    ///
+    /// WHY (review CX-05-H1): Naive is the chunk search every index can serve and
+    /// the D-10 fall-through target, so a set without it is incoherent.
+    /// Normalizing keeps every caller valid (selection always has an answer, the
+    /// empty set means "naive only") instead of rejecting a config at runtime.
+    /// The fixed order makes the refusal message and tests stable.
+    pub fn effective_available_modes(&self) -> Vec<QueryMode> {
+        QueryMode::all()
+            .into_iter()
+            .filter(|m| *m == QueryMode::Naive || self.available_modes.contains(m))
+            .collect()
+    }
 }
 
 impl Default for SOTAQueryConfig {
@@ -187,6 +219,10 @@ impl Default for SOTAQueryConfig {
             // WHY 20: Match max_chunks to keep all chunk candidates after reranking.
             rerank_top_k: 20,
             enable_chunk_content: false,
+            // WHY every mode: the query engine cannot see the index it was given.
+            // The caller that loaded the index narrows this (for example a snapshot
+            // without relationship vectors drops Global, plan 221-06).
+            available_modes: QueryMode::all(),
         }
     }
 }
@@ -412,10 +448,86 @@ impl SOTAQueryEngine {
         self
     }
 
+    /// Narrow the modes this engine may run to the ones the loaded index can serve
+    /// (221, D-06). The stored set is normalized (Naive added, `QueryMode::all()`
+    /// order, no duplicates): see [`SOTAQueryConfig::effective_available_modes`].
+    pub fn with_available_modes(mut self, modes: Vec<QueryMode>) -> Self {
+        self.config.available_modes = modes;
+        self.config.available_modes = self.config.effective_available_modes();
+        self
+    }
+
     /// Set a custom tokenizer.
     pub fn with_tokenizer(mut self, tokenizer: Arc<dyn Tokenizer>) -> Self {
         self.tokenizer = tokenizer;
         self
+    }
+
+    /// Decide the query mode for one request (221, D-05, D-06, D-07 candidate a).
+    ///
+    /// The one place every selection path goes through, so no path can run a mode
+    /// the loaded index cannot serve:
+    /// - an explicit request for an unavailable mode is refused with
+    ///   `QueryError::InvalidQuery` (never a substitute mode);
+    /// - adaptive selection uses `QueryIntent::recommended_mode_among`;
+    /// - the configured default is remapped the same way when unavailable.
+    ///
+    /// Returns the mode and the `mode_selection` metadata object
+    /// (`{source, intent?, remapped_from?}`) for the context the caller returns.
+    fn select_mode(
+        &self,
+        requested: Option<QueryMode>,
+        keywords: &ExtractedKeywords,
+    ) -> Result<(QueryMode, serde_json::Value)> {
+        let available = self.config.effective_available_modes();
+
+        if let Some(mode) = requested {
+            if !available.contains(&mode) {
+                let list = available
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let why = if mode == QueryMode::Global {
+                    " (global mode searches relationship vectors and this index has none)"
+                } else {
+                    ""
+                };
+                return Err(QueryError::InvalidQuery(format!(
+                    "mode '{}' is not available on this index{}; available modes: {}",
+                    mode.as_str(),
+                    why,
+                    list
+                )));
+            }
+            return Ok((mode, serde_json::json!({ "source": "request" })));
+        }
+
+        if self.config.use_adaptive_mode {
+            let intent = keywords.query_intent;
+            let wanted = intent.recommended_mode();
+            let mode = intent.recommended_mode_among(&available);
+            let mut selection = serde_json::json!({
+                "source": "adaptive",
+                "intent": intent.to_string(),
+            });
+            if mode != wanted {
+                selection["remapped_from"] = serde_json::json!(wanted.as_str());
+            }
+            return Ok((mode, selection));
+        }
+
+        let wanted = self.config.default_mode;
+        let mode = if available.contains(&wanted) {
+            wanted
+        } else {
+            QueryIntent::substitute_mode_among(&available)
+        };
+        let mut selection = serde_json::json!({ "source": "default" });
+        if mode != wanted {
+            selection["remapped_from"] = serde_json::json!(wanted.as_str());
+        }
+        Ok((mode, selection))
     }
 
     /// Build a `QueryResponse` with quality scoring and optional keyword extraction.
@@ -804,13 +916,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode");
 
@@ -967,6 +1073,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Generate answer (if not context-only)
@@ -1046,13 +1155,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (workspace embedding)");
 
@@ -1196,6 +1299,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Generate answer
@@ -1276,13 +1382,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (workspace config)");
 
@@ -1415,6 +1515,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Generate answer
@@ -1498,13 +1601,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (full config)");
 
@@ -1621,6 +1718,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Generate answer using OVERRIDE LLM or default
@@ -1692,13 +1792,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (stream full config)");
 
@@ -1807,6 +1901,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Handle empty context (D-11: the context is marked by the gate)
@@ -1910,13 +2007,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (LLM override)");
 
@@ -2028,6 +2119,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Generate answer using OVERRIDE LLM provider
@@ -2081,13 +2175,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, streaming = true, "Selected query mode for streaming");
 
@@ -2188,6 +2276,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         // Step 6: Handle empty context (D-11)
@@ -2404,13 +2495,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         // Step 3: Compute embeddings
         let embeddings =
@@ -2508,6 +2593,9 @@ impl SOTAQueryEngine {
 
         // No-evidence gate (D-11): an empty truncated context marks itself and
         // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
         self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         Ok((final_context, mode))
@@ -2761,6 +2849,26 @@ impl SOTAQueryEngine {
         tenant_id: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<QueryContext> {
+        // Global is unavailable on this index (no relationship vectors, counted
+        // by the caller): run no relationship or untyped search, go straight to
+        // the chunk search (review FB-02-M3, cost half).
+        if !self
+            .config
+            .effective_available_modes()
+            .contains(&QueryMode::Global)
+        {
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_VECTORS,
+                false,
+            ));
+        }
+
         let mut context = QueryContext::new();
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();
@@ -4006,6 +4114,30 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         workspace_id: Option<String>,
         vector_storage: &Arc<dyn VectorStorage>,
     ) -> Result<QueryContext> {
+        // Global is unavailable on this index: no relationship or untyped
+        // search, straight to the chunk search (review FB-02-M3, cost half).
+        if !self
+            .config
+            .effective_available_modes()
+            .contains(&QueryMode::Global)
+        {
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
+                )
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_VECTORS,
+                false,
+            ));
+        }
+
         let mut context = QueryContext::new();
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();

@@ -50,6 +50,48 @@ impl QueryIntent {
         }
     }
 
+    /// The recommended mode, restricted to the modes the loaded index can serve.
+    ///
+    /// WHY (221, D-06, D-07 candidate a): the intent's own mapping names Global
+    /// for relational questions, but Global searches relationship vectors, and an
+    /// index without them cannot serve it. Adaptive selection therefore takes the
+    /// intent's mode when it is available and otherwise the first available of
+    /// Mix, Hybrid, Local, Naive. Global is never a substitute for another mode.
+    ///
+    /// Naive is the floor: it is the chunk search every index can serve, so a
+    /// slice that lacks it still yields Naive (callers normally pass the engine's
+    /// `effective_available_modes`, which always contains it).
+    pub fn recommended_mode_among(
+        &self,
+        available: &[crate::modes::QueryMode],
+    ) -> crate::modes::QueryMode {
+        let own = self.recommended_mode();
+        if available.contains(&own) {
+            own
+        } else {
+            Self::substitute_mode_among(available)
+        }
+    }
+
+    /// The mode that stands in for an unavailable one: the first available of Mix,
+    /// Hybrid, Local, Naive. Global is never a substitute. Naive is the floor, so a
+    /// slice that lacks every one of them still yields Naive.
+    ///
+    /// Shared by [`Self::recommended_mode_among`] and the engine's remap of an
+    /// unavailable configured default mode.
+    pub fn substitute_mode_among(available: &[crate::modes::QueryMode]) -> crate::modes::QueryMode {
+        use crate::modes::QueryMode;
+        [
+            QueryMode::Mix,
+            QueryMode::Hybrid,
+            QueryMode::Local,
+            QueryMode::Naive,
+        ]
+        .into_iter()
+        .find(|m| available.contains(m))
+        .unwrap_or(QueryMode::Naive)
+    }
+
     /// Parse from string (case-insensitive).
     pub fn from_str_loose(s: &str) -> Self {
         match s.to_lowercase().as_str() {
@@ -220,5 +262,114 @@ mod tests {
             QueryIntent::Relational.recommended_mode(),
             crate::modes::QueryMode::Global
         );
+    }
+
+    /// The five modes' subsets, as bitmasks 0..32, in `QueryMode::all()` order.
+    fn subset(mask: u32) -> Vec<crate::modes::QueryMode> {
+        crate::modes::QueryMode::all()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, m)| m)
+            .collect()
+    }
+
+    /// The set normalized the way the engine does: the subset plus Naive.
+    fn normalized(mask: u32) -> Vec<crate::modes::QueryMode> {
+        subset(mask | 1)
+    }
+
+    const ALL_INTENTS: [QueryIntent; 5] = [
+        QueryIntent::Factual,
+        QueryIntent::Relational,
+        QueryIntent::Exploratory,
+        QueryIntent::Comparative,
+        QueryIntent::Procedural,
+    ];
+
+    #[test]
+    fn recommended_mode_among_never_returns_an_unavailable_mode() {
+        use crate::modes::QueryMode;
+        for intent in ALL_INTENTS {
+            for mask in 0..32u32 {
+                let set = normalized(mask);
+                let got = intent.recommended_mode_among(&set);
+                assert!(
+                    set.contains(&got),
+                    "{intent} over {set:?} returned {got}, which is not available"
+                );
+                // A direct caller that skips normalizing still gets Naive at worst.
+                let raw = intent.recommended_mode_among(&subset(mask));
+                assert!(
+                    subset(mask).contains(&raw) || raw == QueryMode::Naive,
+                    "{intent} over raw {:?} returned {raw}",
+                    subset(mask)
+                );
+            }
+            // Every mode available: the intent's own mode.
+            assert_eq!(
+                intent.recommended_mode_among(&QueryMode::all()),
+                intent.recommended_mode()
+            );
+            // The empty set normalizes to Naive.
+            assert_eq!(
+                intent.recommended_mode_among(&normalized(0)),
+                QueryMode::Naive
+            );
+        }
+    }
+
+    #[test]
+    fn recommended_mode_among_without_global_remaps_relational_to_mix() {
+        use crate::modes::QueryMode;
+        let no_global = [
+            QueryMode::Naive,
+            QueryMode::Local,
+            QueryMode::Hybrid,
+            QueryMode::Mix,
+        ];
+        assert_eq!(
+            QueryIntent::Relational.recommended_mode_among(&no_global),
+            QueryMode::Mix
+        );
+        // The other intents keep their own mode.
+        assert_eq!(
+            QueryIntent::Factual.recommended_mode_among(&no_global),
+            QueryMode::Local
+        );
+        assert_eq!(
+            QueryIntent::Exploratory.recommended_mode_among(&no_global),
+            QueryMode::Hybrid
+        );
+        // Without Mix, Hybrid is next, then Local, then Naive.
+        assert_eq!(
+            QueryIntent::Relational.recommended_mode_among(&[
+                QueryMode::Naive,
+                QueryMode::Local,
+                QueryMode::Hybrid
+            ]),
+            QueryMode::Hybrid
+        );
+        assert_eq!(
+            QueryIntent::Relational.recommended_mode_among(&[QueryMode::Naive, QueryMode::Local]),
+            QueryMode::Local
+        );
+    }
+
+    #[test]
+    fn recommended_mode_among_global_only_set() {
+        use crate::modes::QueryMode;
+        // `{Global}` normalizes to `{Naive, Global}`: Relational stays Global,
+        // every other intent gets Naive. Global is never a substitute.
+        let set = normalized(1 << 2);
+        assert_eq!(set, vec![QueryMode::Naive, QueryMode::Global]);
+        for intent in ALL_INTENTS {
+            let want = if intent == QueryIntent::Relational {
+                QueryMode::Global
+            } else {
+                QueryMode::Naive
+            };
+            assert_eq!(intent.recommended_mode_among(&set), want, "{intent}");
+        }
     }
 }

@@ -32,6 +32,13 @@ pub const METADATA_FALLBACK: &str = "fallback";
 /// entity, relationship or chunk and answer generation was skipped (D-11).
 pub const METADATA_NO_RELEVANT_CONTEXT: &str = "no_relevant_context";
 
+/// Metadata key: `{source, intent?, remapped_from?}` saying how the query mode
+/// was chosen (221, D-05, D-06, D-07). `source` is `request`, `adaptive` or
+/// `default`; `intent` is present for `adaptive` only; `remapped_from` is
+/// present only when the mode first chosen was unavailable on this index and
+/// another mode ran in its place.
+pub const METADATA_MODE_SELECTION: &str = "mode_selection";
+
 /// Metadata key (internal): `true` when some search returned a tenant-eligible
 /// candidate before the score filter. Lets the no-evidence gate tell "nothing
 /// to search" from "nothing scored high enough".

@@ -284,6 +284,7 @@ mod sota_config_tests {
             min_rerank_score: 0.3,
             rerank_top_k: 10,
             enable_chunk_content: false,
+            available_modes: QueryMode::all(),
         };
 
         assert_eq!(config.default_mode, QueryMode::Local);
@@ -3199,5 +3200,395 @@ mod retrieval_correctness_tests {
         let parts: Vec<String> = stream.map(|r| r.unwrap()).collect().await;
 
         assert_eq!(parts, vec![NO_RELEVANT_CONTEXT_ANSWER.to_string()]);
+    }
+}
+
+// =============================================================================
+// Mode availability (phase 221, D-05 engine half, D-06, D-07 candidate a)
+// =============================================================================
+
+mod mode_availability_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use edgequake_query::context::{FALLBACK_KIND_CHUNK_SEARCH, REASON_NO_RELATIONSHIP_VECTORS};
+    use edgequake_query::QueryError;
+    use edgequake_storage::VectorSearchResult;
+
+    type StorageResult<T> = std::result::Result<T, edgequake_storage::StorageError>;
+    use std::sync::Mutex;
+
+    /// Every mode except Global: an index without relationship vectors.
+    fn without_global() -> Vec<QueryMode> {
+        vec![
+            QueryMode::Naive,
+            QueryMode::Local,
+            QueryMode::Hybrid,
+            QueryMode::Mix,
+        ]
+    }
+
+    fn config(modes: Vec<QueryMode>) -> SOTAQueryConfig {
+        SOTAQueryConfig {
+            use_keyword_extraction: false,
+            use_adaptive_mode: false,
+            enable_rerank: false,
+            available_modes: modes,
+            ..Default::default()
+        }
+    }
+
+    fn engine_over(
+        cfg: SOTAQueryConfig,
+        vs: Arc<dyn VectorStorage>,
+        provider: &Arc<MockProvider>,
+    ) -> SOTAQueryEngine {
+        SOTAQueryEngine::with_mock_keywords(
+            cfg,
+            vs,
+            Arc::new(MemoryGraphStorage::new("test")),
+            provider.clone(),
+            provider.clone(),
+        )
+    }
+
+    async fn storage_with_chunk() -> Arc<MemoryVectorStorage> {
+        let vs = Arc::new(MemoryVectorStorage::new("test", 1536));
+        // The mock provider's default embedding is `[0.1; 1536]`, the raw query
+        // embedding: this chunk has cosine 1.0 with it.
+        vs.upsert(&[(
+            "chunk-1".to_string(),
+            vec![0.1_f32; 1536],
+            json!({"type": "chunk", "content": "a chunk", "document_id": "doc-1"}),
+        )])
+        .await
+        .unwrap();
+        vs
+    }
+
+    /// A `VectorStorage` that delegates to `MemoryVectorStorage` and records
+    /// every typed search's vector type and every untyped search.
+    struct CountingStorage {
+        inner: MemoryVectorStorage,
+        typed: Mutex<Vec<String>>,
+        untyped: Mutex<usize>,
+    }
+
+    impl CountingStorage {
+        fn new() -> Self {
+            Self {
+                inner: MemoryVectorStorage::new("test", 1536),
+                typed: Mutex::new(Vec::new()),
+                untyped: Mutex::new(0),
+            }
+        }
+        fn typed_searches(&self) -> Vec<String> {
+            self.typed.lock().unwrap().clone()
+        }
+        fn untyped_searches(&self) -> usize {
+            *self.untyped.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl VectorStorage for CountingStorage {
+        fn namespace(&self) -> &str {
+            self.inner.namespace()
+        }
+        fn dimension(&self) -> usize {
+            self.inner.dimension()
+        }
+        async fn initialize(&self) -> StorageResult<()> {
+            self.inner.initialize().await
+        }
+        async fn finalize(&self) -> StorageResult<()> {
+            self.inner.finalize().await
+        }
+        async fn query(
+            &self,
+            query_embedding: &[f32],
+            top_k: usize,
+            filter_ids: Option<&[String]>,
+        ) -> StorageResult<Vec<VectorSearchResult>> {
+            *self.untyped.lock().unwrap() += 1;
+            self.inner.query(query_embedding, top_k, filter_ids).await
+        }
+        async fn upsert(
+            &self,
+            data: &[(String, Vec<f32>, serde_json::Value)],
+        ) -> StorageResult<()> {
+            self.inner.upsert(data).await
+        }
+        async fn delete(&self, ids: &[String]) -> StorageResult<()> {
+            self.inner.delete(ids).await
+        }
+        async fn delete_entity(&self, entity_name: &str) -> StorageResult<()> {
+            self.inner.delete_entity(entity_name).await
+        }
+        async fn delete_entity_relations(&self, entity_name: &str) -> StorageResult<()> {
+            self.inner.delete_entity_relations(entity_name).await
+        }
+        async fn get_by_id(&self, id: &str) -> StorageResult<Option<Vec<f32>>> {
+            self.inner.get_by_id(id).await
+        }
+        async fn get_by_ids(&self, ids: &[String]) -> StorageResult<Vec<(String, Vec<f32>)>> {
+            self.inner.get_by_ids(ids).await
+        }
+        async fn is_empty(&self) -> StorageResult<bool> {
+            self.inner.is_empty().await
+        }
+        async fn count(&self) -> StorageResult<usize> {
+            self.inner.count().await
+        }
+        async fn clear(&self) -> StorageResult<()> {
+            self.inner.clear().await
+        }
+        async fn query_by_type(
+            &self,
+            query_embedding: &[f32],
+            top_k: usize,
+            vector_type: &str,
+            filter_ids: Option<&[String]>,
+        ) -> StorageResult<Vec<VectorSearchResult>> {
+            self.typed.lock().unwrap().push(vector_type.to_string());
+            self.inner
+                .query_by_type(query_embedding, top_k, vector_type, filter_ids)
+                .await
+        }
+    }
+
+    async fn counting_with_chunk() -> Arc<CountingStorage> {
+        let vs = Arc::new(CountingStorage::new());
+        vs.upsert(&[(
+            "chunk-1".to_string(),
+            vec![0.1_f32; 1536],
+            json!({"type": "chunk", "content": "a chunk", "document_id": "doc-1"}),
+        )])
+        .await
+        .unwrap();
+        vs
+    }
+
+    #[tokio::test]
+    async fn hybrid_without_global_skips_the_relationship_search() {
+        let vs = counting_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(config(without_global()), vs.clone(), &provider);
+
+        let response = engine
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Hybrid)
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+
+        let typed = vs.typed_searches();
+        assert!(
+            !typed.iter().any(|t| t == "relationship"),
+            "no relationship search without Global, got typed searches {typed:?}"
+        );
+        assert_eq!(
+            vs.untyped_searches(),
+            0,
+            "no untyped search in the global leg, typed searches {typed:?}"
+        );
+        // The local leg also fell through here (the fixture has no entity
+        // vectors); the global entry is the one this test is about.
+        assert!(
+            response.context.fallback_entries().contains(&json!({
+                "leg": "global",
+                "kind": FALLBACK_KIND_CHUNK_SEARCH,
+                "reason": REASON_NO_RELATIONSHIP_VECTORS,
+            })),
+            "fallback: {:?}",
+            response.context.fallback_entries()
+        );
+        assert!(
+            response.context.chunks.iter().any(|c| c.id == "chunk-1"),
+            "the raw-query chunk search still answers"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_with_every_mode_runs_the_relationship_search() {
+        let vs = counting_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(config(QueryMode::all()), vs.clone(), &provider);
+
+        engine
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Hybrid)
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            vs.typed_searches().iter().any(|t| t == "relationship"),
+            "the relationship search runs when Global is available, got {:?}",
+            vs.typed_searches()
+        );
+    }
+
+    fn adaptive_config(modes: Vec<QueryMode>) -> SOTAQueryConfig {
+        SOTAQueryConfig {
+            use_keyword_extraction: true,
+            use_adaptive_mode: true,
+            ..config(modes)
+        }
+    }
+
+    const RELATIONAL_QUERY: &str = "How does EdgeQuake relate to PostgreSQL?";
+
+    #[tokio::test]
+    async fn adaptive_relational_without_global_runs_mix() {
+        let vs = storage_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(adaptive_config(without_global()), vs, &provider);
+
+        let response = engine
+            .query(QueryRequest::new(RELATIONAL_QUERY).context_only())
+            .await
+            .unwrap();
+
+        assert_eq!(response.mode, QueryMode::Mix);
+        assert_eq!(
+            response.context.metadata["mode_selection"],
+            json!({"source": "adaptive", "intent": "relational", "remapped_from": "global"})
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_relational_with_global_runs_global() {
+        let vs = storage_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(adaptive_config(QueryMode::all()), vs, &provider);
+
+        let response = engine
+            .query(QueryRequest::new(RELATIONAL_QUERY).context_only())
+            .await
+            .unwrap();
+
+        assert_eq!(response.mode, QueryMode::Global);
+        assert_eq!(
+            response.context.metadata["mode_selection"],
+            json!({"source": "adaptive", "intent": "relational"})
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_unavailable_mode_is_refused() {
+        let vs = counting_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(config(without_global()), vs.clone(), &provider);
+
+        let err = engine
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Global)
+                    .context_only(),
+            )
+            .await
+            .expect_err("global must be refused, never substituted");
+
+        match err {
+            QueryError::InvalidQuery(msg) => {
+                assert!(msg.contains("global"), "names the mode: {msg}");
+                assert!(msg.contains("relationship vectors"), "says why: {msg}");
+                assert!(
+                    msg.contains("naive, local, hybrid, mix"),
+                    "lists modes: {msg}"
+                );
+            }
+            other => panic!("expected InvalidQuery, got {other:?}"),
+        }
+        assert!(
+            vs.typed_searches().is_empty() && vs.untyped_searches() == 0,
+            "no retrieval ran, got {:?}",
+            vs.typed_searches()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_available_mode_reports_request_source() {
+        let vs = storage_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let engine = engine_over(config(without_global()), vs, &provider);
+
+        let response = engine
+            .query(
+                QueryRequest::new("what is it")
+                    .with_mode(QueryMode::Local)
+                    .context_only(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.mode, QueryMode::Local);
+        assert_eq!(
+            response.context.metadata["mode_selection"],
+            json!({"source": "request"})
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_default_is_remapped_when_unavailable() {
+        let vs = storage_with_chunk().await;
+        let provider = Arc::new(MockProvider::new());
+        let mut cfg = config(without_global());
+        cfg.default_mode = QueryMode::Global;
+        let engine = engine_over(cfg, vs, &provider);
+
+        let response = engine
+            .query(QueryRequest::new("what is it").context_only())
+            .await
+            .unwrap();
+
+        assert_eq!(response.mode, QueryMode::Mix);
+        assert_eq!(
+            response.context.metadata["mode_selection"],
+            json!({"source": "default", "remapped_from": "global"})
+        );
+    }
+
+    #[test]
+    fn effective_available_modes_adds_naive_in_stable_order() {
+        let mut cfg = SOTAQueryConfig::default();
+        cfg.available_modes = vec![];
+        assert_eq!(cfg.effective_available_modes(), vec![QueryMode::Naive]);
+        cfg.available_modes = vec![QueryMode::Mix, QueryMode::Global, QueryMode::Mix];
+        assert_eq!(
+            cfg.effective_available_modes(),
+            vec![QueryMode::Naive, QueryMode::Global, QueryMode::Mix]
+        );
+        cfg.available_modes = QueryMode::all();
+        assert_eq!(cfg.effective_available_modes(), QueryMode::all());
+    }
+
+    #[test]
+    fn a_config_serialized_without_available_modes_allows_every_mode() {
+        let mut value = serde_json::to_value(SOTAQueryConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("available_modes");
+        let cfg: SOTAQueryConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(cfg.available_modes, QueryMode::all());
+    }
+
+    #[test]
+    fn with_available_modes_stores_the_normalized_set() {
+        let provider = Arc::new(MockProvider::new());
+        let engine = SOTAQueryEngine::with_mock_keywords(
+            SOTAQueryConfig::default(),
+            Arc::new(MemoryVectorStorage::new("test", 1536)),
+            Arc::new(MemoryGraphStorage::new("test")),
+            provider.clone(),
+            provider,
+        )
+        .with_available_modes(vec![QueryMode::Hybrid, QueryMode::Local]);
+        assert_eq!(
+            engine.config().available_modes,
+            vec![QueryMode::Naive, QueryMode::Local, QueryMode::Hybrid]
+        );
     }
 }
