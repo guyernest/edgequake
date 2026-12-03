@@ -75,7 +75,14 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::context::{QueryContext, RetrievedRelationship};
+use crate::context::{
+    QueryContext, RetrievedEntity, RetrievedRelationship, FALLBACK_KIND_CHUNK_SEARCH,
+    FALLBACK_KIND_VECTOR_SEARCH, METADATA_MODE_SELECTION, NO_EVIDENCE_BELOW_MIN_SCORE,
+    NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED, NO_EVIDENCE_NO_CANDIDATES, NO_RELEVANT_CONTEXT_ANSWER,
+    REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES, REASON_NO_BM25_STORAGE,
+    REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE, REASON_NO_ENTITY_VECTORS,
+    REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE, REASON_NO_RELATIONSHIP_VECTORS,
+};
 use crate::error::{QueryError, Result};
 use crate::helpers::{
     build_chunk_from_result, build_entity_from_node, build_relationship_from_edge,
@@ -141,6 +148,37 @@ pub struct SOTAQueryConfig {
     /// Enable chunk content hydration from KV storage.
     /// When true, chunks with empty content are backfilled from KV.
     pub enable_chunk_content: bool,
+
+    /// The query modes the loaded index can serve (221, D-06, D-07).
+    ///
+    /// Every mode-selection path (explicit request, adaptive intent, configured
+    /// default) is checked against this set by `select_mode`. Use
+    /// [`SOTAQueryConfig::effective_available_modes`] to read it: that adds the
+    /// Naive floor. Missing from older serialized configs: defaults to every mode.
+    #[serde(default = "default_available_modes")]
+    pub available_modes: Vec<QueryMode>,
+}
+
+/// Serde default for [`SOTAQueryConfig::available_modes`]: every mode.
+fn default_available_modes() -> Vec<QueryMode> {
+    QueryMode::all()
+}
+
+impl SOTAQueryConfig {
+    /// The available modes the engine actually selects from: the configured set
+    /// plus Naive, in `QueryMode::all()` order, without duplicates.
+    ///
+    /// WHY (review CX-05-H1): Naive is the chunk search every index can serve and
+    /// the D-10 fall-through target, so a set without it is incoherent.
+    /// Normalizing keeps every caller valid (selection always has an answer, the
+    /// empty set means "naive only") instead of rejecting a config at runtime.
+    /// The fixed order makes the refusal message and tests stable.
+    pub fn effective_available_modes(&self) -> Vec<QueryMode> {
+        QueryMode::all()
+            .into_iter()
+            .filter(|m| *m == QueryMode::Naive || self.available_modes.contains(m))
+            .collect()
+    }
 }
 
 impl Default for SOTAQueryConfig {
@@ -181,6 +219,10 @@ impl Default for SOTAQueryConfig {
             // WHY 20: Match max_chunks to keep all chunk candidates after reranking.
             rerank_top_k: 20,
             enable_chunk_content: false,
+            // WHY every mode: the query engine cannot see the index it was given.
+            // The caller that loaded the index narrows this (for example a snapshot
+            // without relationship vectors drops Global, plan 221-06).
+            available_modes: QueryMode::all(),
         }
     }
 }
@@ -247,6 +289,54 @@ impl QueryEmbeddings {
             query: embedding.clone(),
             high_level: embedding.clone(),
             low_level: embedding,
+        }
+    }
+}
+
+/// Pick the reason code for a typed vector search that built nothing.
+///
+/// Reason rule (review CX-02-M1), used by every leg: a leg's typed search
+/// returns `hits`; `eligible` are the hits that pass the tenant filter (before
+/// the score filter). When nothing is built the reason is the `no_vectors` code
+/// only when `eligible` is empty AND `hits` is smaller than the number
+/// requested, which means the index holds no tenant-visible vector of that
+/// type. Otherwise it is the `below_threshold` code, which also covers a
+/// candidate window filled by another tenant's records, so a reason never
+/// changes because of, and never reveals, another tenant's records.
+fn typed_miss_reason(
+    no_vectors: &'static str,
+    below_threshold: &'static str,
+    hits: usize,
+    requested: usize,
+    eligible: usize,
+) -> &'static str {
+    if eligible == 0 && hits < requested {
+        no_vectors
+    } else {
+        below_threshold
+    }
+}
+
+/// Add `entity` to `context`, or keep the stronger copy when the name is
+/// already present (review CX-02-H1).
+///
+/// `seen` maps an entity name to its slot in `context.entities`. A repeated
+/// name replaces the stored copy only when the new score is strictly higher, so
+/// a tie keeps the first copy and the slot keeps its first-appearance position.
+fn merge_entity_keep_stronger(
+    context: &mut QueryContext,
+    seen: &mut HashMap<String, usize>,
+    entity: &RetrievedEntity,
+) {
+    match seen.get(&entity.name) {
+        None => {
+            seen.insert(entity.name.clone(), context.entities.len());
+            context.add_entity(entity.clone());
+        }
+        Some(&slot) => {
+            if entity.score > context.entities[slot].score {
+                context.entities[slot] = entity.clone();
+            }
         }
     }
 }
@@ -358,10 +448,86 @@ impl SOTAQueryEngine {
         self
     }
 
+    /// Narrow the modes this engine may run to the ones the loaded index can serve
+    /// (221, D-06). The stored set is normalized (Naive added, `QueryMode::all()`
+    /// order, no duplicates): see [`SOTAQueryConfig::effective_available_modes`].
+    pub fn with_available_modes(mut self, modes: Vec<QueryMode>) -> Self {
+        self.config.available_modes = modes;
+        self.config.available_modes = self.config.effective_available_modes();
+        self
+    }
+
     /// Set a custom tokenizer.
     pub fn with_tokenizer(mut self, tokenizer: Arc<dyn Tokenizer>) -> Self {
         self.tokenizer = tokenizer;
         self
+    }
+
+    /// Decide the query mode for one request (221, D-05, D-06, D-07 candidate a).
+    ///
+    /// The one place every selection path goes through, so no path can run a mode
+    /// the loaded index cannot serve:
+    /// - an explicit request for an unavailable mode is refused with
+    ///   `QueryError::InvalidQuery` (never a substitute mode);
+    /// - adaptive selection uses `QueryIntent::recommended_mode_among`;
+    /// - the configured default is remapped the same way when unavailable.
+    ///
+    /// Returns the mode and the `mode_selection` metadata object
+    /// (`{source, intent?, remapped_from?}`) for the context the caller returns.
+    fn select_mode(
+        &self,
+        requested: Option<QueryMode>,
+        keywords: &ExtractedKeywords,
+    ) -> Result<(QueryMode, serde_json::Value)> {
+        let available = self.config.effective_available_modes();
+
+        if let Some(mode) = requested {
+            if !available.contains(&mode) {
+                let list = available
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let why = if mode == QueryMode::Global {
+                    " (global mode searches relationship vectors and this index has none)"
+                } else {
+                    ""
+                };
+                return Err(QueryError::InvalidQuery(format!(
+                    "mode '{}' is not available on this index{}; available modes: {}",
+                    mode.as_str(),
+                    why,
+                    list
+                )));
+            }
+            return Ok((mode, serde_json::json!({ "source": "request" })));
+        }
+
+        if self.config.use_adaptive_mode {
+            let intent = keywords.query_intent;
+            let wanted = intent.recommended_mode();
+            let mode = intent.recommended_mode_among(&available);
+            let mut selection = serde_json::json!({
+                "source": "adaptive",
+                "intent": intent.to_string(),
+            });
+            if mode != wanted {
+                selection["remapped_from"] = serde_json::json!(wanted.as_str());
+            }
+            return Ok((mode, selection));
+        }
+
+        let wanted = self.config.default_mode;
+        let mode = if available.contains(&wanted) {
+            wanted
+        } else {
+            QueryIntent::substitute_mode_among(&available)
+        };
+        let mut selection = serde_json::json!({ "source": "default" });
+        if mode != wanted {
+            selection["remapped_from"] = serde_json::json!(wanted.as_str());
+        }
+        Ok((mode, selection))
     }
 
     /// Build a `QueryResponse` with quality scoring and optional keyword extraction.
@@ -377,7 +543,13 @@ impl SOTAQueryEngine {
         keywords: &ExtractedKeywords,
         request: &crate::engine::QueryRequest,
     ) -> crate::engine::QueryResponse {
-        let quality = if !answer.is_empty() && !request.context_only && !request.prompt_only {
+        // D-11: a context marked "no relevant context" carries the fixed answer,
+        // which is not an answer to score against evidence.
+        let quality = if !answer.is_empty()
+            && !request.context_only
+            && !request.prompt_only
+            && context.no_relevant_context_code().is_none()
+        {
             Some(crate::quality::AnswerQuality::compute(&context, &answer))
         } else {
             None
@@ -502,19 +674,30 @@ impl SOTAQueryEngine {
         }
     }
 
-    /// Sort entities by degree (descending) for importance-based ranking.
+    /// Sort entities by similarity score (descending), then degree (descending).
     ///
-    /// High-degree entities are more connected in the knowledge graph
-    /// and typically represent more important/central concepts.
+    /// D-09: the score says how well the entity matches THIS query; the degree
+    /// only says how connected it is. Degree used to come first, which put the
+    /// graph's best-connected hubs ahead of the entity the query matched. Degree
+    /// now breaks ties between equal scores; equal score and degree keep the
+    /// retrieval order (the sort is stable).
+    ///
+    /// `total_cmp` is used so an unexpected NaN cannot panic the sort; every leg
+    /// admits only scores `>= min_score`, and a NaN comparison is false, so no
+    /// non-finite score reaches this sort in practice.
+    ///
+    /// The method name is kept: it is called from eight query paths.
     fn sort_entities_by_degree(&self, entities: &mut [crate::context::RetrievedEntity]) {
         entities.sort_by(|a, b| {
-            // Sort by degree descending (higher degree = more important)
-            b.degree.cmp(&a.degree)
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.degree.cmp(&a.degree))
         });
         tracing::debug!(
             entity_count = entities.len(),
+            top_score = entities.first().map(|e| e.score).unwrap_or(0.0),
             top_degree = entities.first().map(|e| e.degree).unwrap_or(0),
-            "Sorted entities by degree"
+            "Sorted entities by score, then degree"
         );
     }
 
@@ -733,13 +916,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode");
 
@@ -749,9 +926,12 @@ impl SOTAQueryEngine {
             .unwrap_or(crate::retrieval_mode::RetrievalMode::Vector);
         tracing::debug!(retrieval_mode = %retrieval_mode, "Selected retrieval mode");
 
-        // Step 3: Compute embeddings (skip if BM25-only -- no embeddings needed)
+        // Step 3: Compute embeddings (skip only if BM25-only AND BM25 storage is
+        // present -- no embeddings needed). Review CX-02-H2: a BM25 request on an
+        // engine without BM25 storage falls back to vector search, which needs
+        // real embeddings, so they are computed in that case too.
         let embed_start = std::time::Instant::now();
-        let embeddings = if retrieval_mode.uses_vector() {
+        let embeddings = if retrieval_mode.uses_vector() || self.bm25_storage.is_none() {
             QueryEmbeddings::compute(
                 &request.query,
                 &keywords,
@@ -874,7 +1054,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -888,8 +1071,17 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer (if not context-only)
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -963,13 +1155,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (workspace embedding)");
 
@@ -980,7 +1166,9 @@ impl SOTAQueryEngine {
 
         // Step 3: Compute embeddings using WORKSPACE-SPECIFIC provider
         let embed_start = std::time::Instant::now();
-        let embeddings = if retrieval_mode.uses_vector() {
+        // Review CX-02-H2: also computed when BM25 storage is absent, because the
+        // BM25 wrappers then fall back to vector search and need real embeddings.
+        let embeddings = if retrieval_mode.uses_vector() || self.bm25_storage.is_none() {
             QueryEmbeddings::compute(&request.query, &keywords, embedding_provider.as_ref())
                 .await?
         } else {
@@ -1092,7 +1280,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1106,8 +1297,17 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1182,13 +1382,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (workspace config)");
 
@@ -1302,7 +1496,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1316,8 +1513,17 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1395,13 +1601,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (full config)");
 
@@ -1499,7 +1699,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1513,8 +1716,17 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer using OVERRIDE LLM or default
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1580,13 +1792,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (stream full config)");
 
@@ -1676,7 +1882,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1690,15 +1899,19 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
-        // Step 6: Handle empty context
-        if final_context.is_empty() {
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
+        // Step 6: Handle empty context (D-11: the context is marked by the gate)
+        if gated {
             return Ok((
                 final_context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -1794,13 +2007,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, "Selected query mode (LLM override)");
 
@@ -1893,7 +2100,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -1907,8 +2117,17 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
         // Step 6: Generate answer using OVERRIDE LLM provider
-        let (answer, generated_tokens) = if request.context_only {
+        let (answer, generated_tokens) = if gated {
+            (self.no_evidence_answer(&request, &final_context), 0)
+        } else if request.context_only {
             (String::new(), 0)
         } else if request.prompt_only {
             (self.build_prompt(&request.query, &final_context), 0)
@@ -1956,13 +2175,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         tracing::debug!(mode = %mode, streaming = true, "Selected query mode for streaming");
 
@@ -2044,7 +2257,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -2058,11 +2274,18 @@ impl SOTAQueryEngine {
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
 
-        // Step 6: Handle empty context
-        if final_context.is_empty() {
-            return Ok(futures::stream::once(async {
-                Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-            }).boxed());
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        let gated = self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
+
+        // Step 6: Handle empty context (D-11)
+        if gated {
+            return Ok(
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
+            );
         }
 
         // Step 7: Build prompt and stream response
@@ -2124,15 +2347,12 @@ impl SOTAQueryEngine {
         // Step 1: Get context (this handles keywords, mode selection, retrieval, truncation)
         let (context, mode) = self.get_context(&request).await?;
 
-        // Step 2: Handle empty context
+        // Step 2: Handle empty context (D-11: `get_context` marked it already)
         if context.is_empty() {
             return Ok((
                 context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -2202,15 +2422,12 @@ impl SOTAQueryEngine {
         // Step 1: Get context (this handles keywords, mode selection, retrieval, truncation)
         let (context, mode) = self.get_context(&request).await?;
 
-        // Step 2: Handle empty context
+        // Step 2: Handle empty context (D-11: `get_context` marked it already)
         if context.is_empty() {
             return Ok((
                 context,
                 mode,
-                futures::stream::once(async {
-                    Ok("I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string())
-                })
-                .boxed(),
+                futures::stream::once(async { Ok(NO_RELEVANT_CONTEXT_ANSWER.to_string()) }).boxed(),
             ));
         }
 
@@ -2278,13 +2495,7 @@ impl SOTAQueryEngine {
         let keywords = self.validate_keywords(&raw_keywords).await;
 
         // Step 2: Determine query mode
-        let mode = if let Some(m) = request.mode {
-            m
-        } else if self.config.use_adaptive_mode {
-            keywords.query_intent.recommended_mode()
-        } else {
-            self.config.default_mode
-        };
+        let (mode, mode_selection) = self.select_mode(request.mode, &keywords)?;
 
         // Step 3: Compute embeddings
         let embeddings =
@@ -2363,7 +2574,10 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 5: Apply truncation
+        // Step 5: Apply truncation. Whether retrieval found anything is read
+        // BEFORE truncation, so the no-evidence gate can tell "nothing found"
+        // from "everything was cut by the token budget" (review FB-02-M1).
+        let retrieved_had_evidence = !context.is_empty();
         let (truncated_entities, truncated_relationships, truncated_chunks) = balance_context(
             context.entities.clone(),
             context.relationships.clone(),
@@ -2376,6 +2590,13 @@ impl SOTAQueryEngine {
         final_context.entities = truncated_entities;
         final_context.relationships = truncated_relationships;
         final_context.chunks = truncated_chunks;
+
+        // No-evidence gate (D-11): an empty truncated context marks itself and
+        // skips answer generation.
+        final_context
+            .metadata
+            .insert(METADATA_MODE_SELECTION.to_string(), mode_selection);
+        self.apply_evidence_gate(&mut final_context, retrieved_had_evidence);
 
         Ok((final_context, mode))
     }
@@ -2411,10 +2632,21 @@ impl SOTAQueryEngine {
         // Step 1: Vector search with LOW-level keyword embedding
         // This finds entities relevant to specific terms.
         // Use query_by_type for server-side metadata filtering (S3 Vectors).
+        let requested = self.config.max_entities * 3;
         let entity_vectors = self
             .vector_storage
-            .query_by_type(&embeddings.low_level, self.config.max_entities * 3, "entity", None)
+            .query_by_type(&embeddings.low_level, requested, "entity", None)
             .await?;
+
+        // Tenant-eligible hits, before the score filter: the basis of the
+        // fallback reason (see `typed_miss_reason`) and of `candidates_seen`.
+        let eligible_hits = entity_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
         // Step 2.5: Build entity scores map to preserve vector similarity scores
         let entity_scores: HashMap<String, f32> = entity_vectors
@@ -2449,8 +2681,26 @@ impl SOTAQueryEngine {
             .collect();
 
         if entity_ids.is_empty() {
-            // Fallback to popular entities
-            return self.fallback_to_popular(tenant_id, workspace_id).await;
+            // D-10, D-20: no entity matched, so answer from the chunks that
+            // match the RAW query. The popular-entity fallback is gone: it put
+            // the graph's best-connected hubs in front of an unrelated query.
+            let reason = typed_miss_reason(
+                REASON_NO_ENTITY_VECTORS,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+                entity_vectors.len(),
+                requested,
+                eligible_hits,
+            );
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
         }
 
         // Step 4: Batch fetch nodes and degrees (LightRAG optimization)
@@ -2489,6 +2739,21 @@ impl SOTAQueryEngine {
                 let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
                 context.add_entity(entity);
             }
+        }
+
+        // Review FB-02-M2: matched hits that resolve to no graph node build no
+        // entity, so the leg still has nothing; fall through like a miss.
+        if context.entities.is_empty() {
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+                true,
+            ));
         }
 
         // Step 6: Batch fetch edges for these entities
@@ -2584,25 +2849,54 @@ impl SOTAQueryEngine {
         tenant_id: Option<String>,
         workspace_id: Option<String>,
     ) -> Result<QueryContext> {
+        // Global is unavailable on this index (no relationship vectors, counted
+        // by the caller): run no relationship or untyped search, go straight to
+        // the chunk search (review FB-02-M3, cost half).
+        if !self
+            .config
+            .effective_available_modes()
+            .contains(&QueryMode::Global)
+        {
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_VECTORS,
+                false,
+            ));
+        }
+
         let mut context = QueryContext::new();
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Step 1: Vector search with HIGH-level keyword embedding
-        // This finds relationships relevant to broader concepts
-        let vector_results = self
+        // Step 1: TYPED vector search with HIGH-level keyword embedding.
+        // This finds relationships relevant to broader concepts. The search is
+        // typed (review CX-02-M1, FB-02-M4) so chunk and entity vectors cannot
+        // crowd the relationships out of the candidate window.
+        let requested = self.config.max_relationships * 3;
+        let relationship_vectors = self
             .vector_storage
-            .query(
-                &embeddings.high_level,
-                self.config.max_relationships * 3,
-                None,
-            )
+            .query_by_type(&embeddings.high_level, requested, "relationship", None)
             .await?;
 
-        // Step 2: Filter to relationship vectors only (LightRAG Global mode)
-        let relationship_vectors = filter_by_type(vector_results.clone(), VectorType::Relationship);
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = relationship_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
-        // Step 3: Extract relationships from vector results
+        // D-18: an endpoint entity takes the maximum score of the relationships
+        // that reach it, instead of a placeholder 0.0.
+        let mut endpoint_scores: HashMap<String, f32> = HashMap::new();
+
+        // Step 2/3: Extract relationships from the typed vector results
         for result in relationship_vectors
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -2631,6 +2925,12 @@ impl SOTAQueryEngine {
                 .unwrap_or("");
 
             if !src_id.is_empty() && !tgt_id.is_empty() {
+                for endpoint in [src_id, tgt_id] {
+                    endpoint_scores
+                        .entry(endpoint.to_string())
+                        .and_modify(|s| *s = s.max(result.score))
+                        .or_insert(result.score);
+                }
                 let rel_key = format!("{}->{}:{}", src_id, tgt_id, rel_type);
                 if seen_relationships.insert(rel_key) {
                     // Extract source tracking from vector metadata
@@ -2674,61 +2974,61 @@ impl SOTAQueryEngine {
             }
         }
 
-        // Step 4: Fallback to popular entities if no relationship vectors found
+        // Step 4: No relationship cleared the threshold. D-10, D-20: answer from
+        // the chunks that match the RAW query and say so on this leg. The
+        // popular-entity fallback is gone, and no untyped search runs here.
         if entity_ids.is_empty() {
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    Some(2), // Min degree
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
-                )
-                .await?;
-
-            entity_ids = popular.iter().map(|(n, _)| n.id.clone()).collect();
-
-            for (node, degree) in popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
-                context.add_entity(entity);
-            }
-
-            // Get edges between popular entities
-            if !entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel =
-                        build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                    context.add_relationship(rel);
-                }
-            }
-        } else {
-            // Step 5: Batch fetch entities from relationship endpoints
-            let (nodes_map, degrees) = tokio::join!(
-                self.graph_storage.get_nodes_batch(&entity_ids),
-                self.graph_storage.node_degrees_batch(&entity_ids),
+            let reason = typed_miss_reason(
+                REASON_NO_RELATIONSHIP_VECTORS,
+                REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE,
+                relationship_vectors.len(),
+                requested,
+                eligible_hits,
             );
+            let naive = self
+                .query_naive(embeddings, tenant_id, workspace_id)
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            let nodes_map = nodes_map?;
-            let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+        // Step 5: Batch fetch entities from relationship endpoints
+        let (nodes_map, degrees) = tokio::join!(
+            self.graph_storage.get_nodes_batch(&entity_ids),
+            self.graph_storage.node_degrees_batch(&entity_ids),
+        );
 
-            // WHY: Iterate in relationship discovery order (entity_ids) instead of HashMap.
-            // Global mode discovers entities from relationship endpoints in vector search score order.
-            // Preserving that order ensures deterministic retrieval (same query → same results).
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = degrees.get(id).copied().unwrap_or(0);
-                    let entity = build_entity_from_node(id, &node.properties, degree, 0.0);
-                    context.add_entity(entity);
-                }
+        let nodes_map = nodes_map?;
+        let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+
+        // WHY: Iterate in relationship discovery order (entity_ids) instead of HashMap.
+        // Global mode discovers entities from relationship endpoints in vector search score order.
+        // Preserving that order ensures deterministic retrieval (same query → same results).
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = degrees.get(id).copied().unwrap_or(0);
+                let score = endpoint_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, score);
+                context.add_entity(entity);
             }
         }
 
-        // Step 6: Add chunks from vector search (filter to chunks)
+        // Step 6: Add chunks from vector search (filter to chunks). The untyped
+        // search runs only here, once relationships were found, so global's
+        // chunk evidence on relationship-capable indices is unchanged.
+        let vector_results = self
+            .vector_storage
+            .query(
+                &embeddings.high_level,
+                self.config.max_relationships * 3,
+                None,
+            )
+            .await?;
         let chunk_vectors = filter_by_type(vector_results, VectorType::Chunk);
         for result in chunk_vectors
             .iter()
@@ -2823,21 +3123,22 @@ impl SOTAQueryEngine {
 
         // Round-robin merge with deduplication
         let mut context = QueryContext::new();
-        let mut seen_entities = std::collections::HashSet::new();
+        let mut seen_entities: HashMap<String, usize> = HashMap::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Interleave entities
+        // Carry both legs' markers into the merged context, local first (D-13).
+        context.merge_markers_from(&local);
+        context.merge_markers_from(&global);
+
+        // Interleave entities. An entity both legs return keeps the HIGHER score
+        // (review CX-02-H1), whichever leg finished first.
         let max_len = local.entities.len().max(global.entities.len());
         for i in 0..max_len {
             if let Some(e) = local.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    context.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut context, &mut seen_entities, e);
             }
             if let Some(e) = global.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    context.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut context, &mut seen_entities, e);
             }
         }
 
@@ -2905,6 +3206,13 @@ impl SOTAQueryEngine {
         let mut context = hybrid_result?;
         let chunk_results = chunk_results?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         // Add direct chunks (deduplicated)
         let existing_chunk_ids: std::collections::HashSet<_> =
             context.chunks.iter().map(|c| c.id.clone()).collect();
@@ -2946,27 +3254,38 @@ impl SOTAQueryEngine {
                 tracing::warn!(
                     "BM25 retrieval requested but BM25 storage not configured, falling back to vector"
                 );
-                return match mode {
+                // Review CX-02-H2: the caller computed real embeddings for this
+                // case, so the vector path below searches with them; the entry
+                // says the request was answered by vector search.
+                let vector_context = match mode {
                     QueryMode::Local => {
                         self.query_local(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Global => {
                         self.query_global(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Hybrid => {
                         self.query_hybrid(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Mix => {
                         self.query_mix(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Naive => {
-                        self.query_naive(embeddings, tenant_id, workspace_id).await
+                        self.query_naive(embeddings, tenant_id, workspace_id)
+                            .await?
                     }
                 };
+                return Ok(self.record_fallen_leg(
+                    vector_context,
+                    "bm25",
+                    FALLBACK_KIND_VECTOR_SEARCH,
+                    REASON_NO_BM25_STORAGE,
+                    false,
+                ));
             }
         };
 
@@ -3037,7 +3356,11 @@ impl SOTAQueryEngine {
                 }
                 _ => QueryContext::new(),
             };
-            // Merge graph context (entities and relationships only)
+            // Merge graph context (entities and relationships only).
+            // Review FB-02-L1: the wrapper keeps BM25's chunks, not the graph
+            // leg's, so a merged `chunk_search` entry explains why that leg
+            // contributed no entities.
+            context.merge_markers_from(&graph_context);
             for entity in graph_context.entities {
                 context.add_entity(entity);
             }
@@ -3071,27 +3394,35 @@ impl SOTAQueryEngine {
                 tracing::warn!(
                     "Hybrid retrieval requested but BM25 storage not configured, falling back to vector"
                 );
-                return match mode {
+                let vector_context = match mode {
                     QueryMode::Local => {
                         self.query_local(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Global => {
                         self.query_global(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Hybrid => {
                         self.query_hybrid(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Mix => {
                         self.query_mix(keywords, embeddings, tenant_id, workspace_id)
-                            .await
+                            .await?
                     }
                     QueryMode::Naive => {
-                        self.query_naive(embeddings, tenant_id, workspace_id).await
+                        self.query_naive(embeddings, tenant_id, workspace_id)
+                            .await?
                     }
                 };
+                return Ok(self.record_fallen_leg(
+                    vector_context,
+                    "bm25",
+                    FALLBACK_KIND_VECTOR_SEARCH,
+                    REASON_NO_BM25_STORAGE,
+                    false,
+                ));
             }
         };
 
@@ -3165,15 +3496,19 @@ impl SOTAQueryEngine {
             self.config.max_chunks,
         );
 
+        // 4. Build final context with fused ranking
+        let mut context = QueryContext::new();
+
+        // Carry the vector legs' markers into the fused context (D-13), before
+        // the vector context's fields are moved out below.
+        context.merge_markers_from(&vector_context);
+
         // Build a map of existing chunk content from vector results
         let chunk_content: HashMap<String, crate::context::RetrievedChunk> = vector_context
             .chunks
             .into_iter()
             .map(|c| (c.id.clone(), c))
             .collect();
-
-        // 4. Build final context with fused ranking
-        let mut context = QueryContext::new();
 
         // Preserve entities and relationships from the vector/graph context
         for entity in vector_context.entities {
@@ -3243,6 +3578,13 @@ impl SOTAQueryEngine {
             .query_by_type(&embeddings.query, self.config.max_chunks * 2, "chunk", None)
             .await?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         for result in chunk_results
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3255,46 +3597,117 @@ impl SOTAQueryEngine {
         Ok(context)
     }
 
-    /// Fallback to popular entities when no vector matches.
-    async fn fallback_to_popular(
+    /// Mark a retrieval leg that fell back and log it.
+    ///
+    /// D-13: the entry is recorded on the leg that fell back, so a merged
+    /// context says which leg it was. `saw_candidates` carries the leg's own
+    /// tenant-eligible candidates (before the score filter) onto the context
+    /// the fall-through returned. The log line carries leg, kind, reason and
+    /// min_score only: never ids and never query text.
+    fn record_fallen_leg(
         &self,
-        tenant_id: Option<String>,
-        workspace_id: Option<String>,
-    ) -> Result<QueryContext> {
-        let mut context = QueryContext::new();
+        mut context: QueryContext,
+        leg: &'static str,
+        kind: &'static str,
+        reason: &'static str,
+        saw_candidates: bool,
+    ) -> QueryContext {
+        context.record_fallback(leg, kind, reason);
+        if saw_candidates {
+            context.note_candidates_seen();
+        }
+        tracing::info!(
+            leg = leg,
+            kind = kind,
+            reason = reason,
+            min_score = self.config.min_score,
+            "retrieval leg fell back"
+        );
+        context
+    }
 
-        let popular = self
-            .graph_storage
-            .get_popular_nodes_with_degree(
-                self.config.max_entities,
-                None,
-                None,
-                tenant_id.as_deref(),
-                workspace_id.as_deref(),
-            )
-            .await?;
+    /// Chunk token budget of the truncation config (total minus the entity and
+    /// relationship budgets), the same figure `balance_context` applies.
+    fn chunk_token_budget(&self) -> usize {
+        self.config
+            .truncation
+            .max_total_tokens
+            .saturating_sub(self.config.truncation.max_entity_tokens)
+            .saturating_sub(self.config.truncation.max_relation_tokens)
+    }
 
-        let entity_ids: Vec<String> = popular.iter().map(|(n, _)| n.id.clone()).collect();
-
-        for (node, degree) in popular {
-            let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
-            context.add_entity(entity);
+    /// No-evidence gate (D-11, D-19).
+    ///
+    /// Call it with the context AFTER `balance_context` and with
+    /// `retrieved_had_evidence` taken BEFORE it. Returns true, and marks the
+    /// context, when the truncated context holds no entity, relationship or
+    /// chunk. The code is decided from what happened before truncation:
+    ///
+    /// - `context_budget_exhausted`: retrieval found evidence and the token
+    ///   budget removed all of it. An instance configuration problem, logged at
+    ///   `warn`, and never reported as "nothing was found".
+    /// - `no_candidates`: no search returned a tenant-eligible candidate of the
+    ///   types this mode reads, so no threshold is involved.
+    /// - `no_evidence_at_or_above_min_score`: candidates existed, none scored
+    ///   at or above the threshold.
+    fn apply_evidence_gate(&self, ctx: &mut QueryContext, retrieved_had_evidence: bool) -> bool {
+        if !ctx.is_empty() {
+            return false;
         }
 
-        // Get edges
-        if !entity_ids.is_empty() {
-            let edges = self
-                .graph_storage
-                .get_edges_for_nodes_batch(&entity_ids)
-                .await?;
-            for edge in edges.iter().take(self.config.max_relationships) {
-                let rel =
-                    build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                context.add_relationship(rel);
-            }
+        let min_score = self.config.min_score;
+        if retrieved_had_evidence {
+            let reason = format!(
+                "evidence was retrieved but none of it fit the context token budget \
+                 (total {}, chunks {}); raise the instance's [query] token budgets",
+                self.config.truncation.max_total_tokens,
+                self.chunk_token_budget()
+            );
+            tracing::warn!(
+                code = NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(NO_EVIDENCE_CONTEXT_BUDGET_EXHAUSTED, &reason);
+        } else if !ctx.candidates_seen() {
+            tracing::info!(
+                code = NO_EVIDENCE_NO_CANDIDATES,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(
+                NO_EVIDENCE_NO_CANDIDATES,
+                "no searchable vector of the types this mode reads was returned for this query",
+            );
+        } else {
+            let reason = format!(
+                "no entity, relationship or chunk scored at or above the similarity threshold {}",
+                min_score
+            );
+            tracing::info!(
+                code = NO_EVIDENCE_BELOW_MIN_SCORE,
+                min_score = min_score,
+                "no relevant context; answer generation skipped"
+            );
+            ctx.mark_no_relevant_context(NO_EVIDENCE_BELOW_MIN_SCORE, &reason);
         }
+        true
+    }
 
-        Ok(context)
+    /// The answer for a gated (empty) context: `""` under context_only, the
+    /// prompt under prompt_only, otherwise the fixed sentence (D-12, D-19).
+    fn no_evidence_answer(
+        &self,
+        request: &crate::engine::QueryRequest,
+        ctx: &QueryContext,
+    ) -> String {
+        if request.context_only {
+            String::new()
+        } else if request.prompt_only {
+            self.build_prompt(&request.query, ctx)
+        } else {
+            NO_RELEVANT_CONTEXT_ANSWER.to_string()
+        }
     }
 
     /// Check if metadata matches tenant filter.
@@ -3365,7 +3778,7 @@ impl SOTAQueryEngine {
     /// "no information found."
     fn build_prompt(&self, query: &str, context: &QueryContext) -> String {
         if context.is_empty() {
-            return "I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string();
+            return NO_RELEVANT_CONTEXT_ANSWER.to_string();
         }
 
         let context_text = context.to_context_string();
@@ -3416,10 +3829,7 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         llm_override: Option<&Arc<dyn crate::LLMProvider>>,
     ) -> Result<(String, usize)> {
         if context.is_empty() {
-            return Ok((
-                "I'm sorry, but I couldn't find any relevant information in my knowledge base to answer your question.".to_string(),
-                0,
-            ));
+            return Ok((NO_RELEVANT_CONTEXT_ANSWER.to_string(), 0));
         }
 
         let prompt = self.build_prompt(query, context);
@@ -3472,6 +3882,13 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             .query_by_type(&embeddings.query, self.config.max_chunks * 2, "chunk", None)
             .await?;
 
+        if chunk_results
+            .iter()
+            .any(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+        {
+            context.note_candidates_seen();
+        }
+
         for result in chunk_results
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3497,9 +3914,19 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
 
         // Step 1: Vector search with LOW-level keyword embedding
         // Use query_by_type for server-side metadata filtering (S3 Vectors).
+        let requested = self.config.max_entities * 3;
         let entity_vectors = vector_storage
-            .query_by_type(&embeddings.low_level, self.config.max_entities * 3, "entity", None)
+            .query_by_type(&embeddings.low_level, requested, "entity", None)
             .await?;
+
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = entity_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
         // Step 2.5: Build entity scores map
         let entity_scores: HashMap<String, f32> = entity_vectors
@@ -3532,79 +3959,85 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             .take(self.config.max_entities)
             .collect();
 
-        // OODA-231: When no entity vectors exist (workspace-isolated storage often only has chunks),
-        // fall back to popular entities from the graph, then continue to collect chunks.
-        // WHY: Early return skipped chunk collection, causing 0 sources in response.
+        // D-10, D-20: workspace-isolated storage often only has chunks. When no
+        // entity vector matched, answer from the chunks that match the RAW query
+        // (through this workspace's vector storage) and say so on this leg. The
+        // popular-entity fallback is gone, and nothing is looked up for the
+        // matched chunks' documents.
         if entity_ids.is_empty() {
-            tracing::debug!(
-                workspace_id = ?workspace_id,
-                "OODA-231: No entity vectors found, falling back to popular entities from graph"
+            let reason = typed_miss_reason(
+                REASON_NO_ENTITY_VECTORS,
+                REASON_NO_ENTITY_AT_OR_ABOVE_MIN_SCORE,
+                entity_vectors.len(),
+                requested,
+                eligible_hits,
             );
-            // Populate context with popular entities from graph
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    None,
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
                 )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            let fallback_entity_ids: Vec<String> =
-                popular.iter().map(|(n, _)| n.id.clone()).collect();
+        // Step 4: Batch fetch nodes and degrees
+        let (nodes_map, degrees) = tokio::join!(
+            self.graph_storage.get_nodes_batch(&entity_ids),
+            self.graph_storage.node_degrees_batch(&entity_ids),
+        );
 
-            for (node, degree) in popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, degree, 0.0);
+        let nodes_map = nodes_map?;
+        let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
+
+        // Step 5: Build entity context
+        // WHY: Use entity_ids (Vec) for deterministic ordering, not HashMap iteration.
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = degrees.get(id).copied().unwrap_or(0);
+                let entity_score = entity_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
                 context.add_entity(entity);
             }
+        }
 
-            // Get edges for fallback entities
-            if !fallback_entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&fallback_entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel =
-                        build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                    context.add_relationship(rel);
-                }
-            }
-            // NOTE: Don't return early - continue to chunk collection below
-        } else {
-            // Step 4: Batch fetch nodes and degrees
-            let (nodes_map, degrees) = tokio::join!(
-                self.graph_storage.get_nodes_batch(&entity_ids),
-                self.graph_storage.node_degrees_batch(&entity_ids),
-            );
-
-            let nodes_map = nodes_map?;
-            let degrees: HashMap<String, usize> = degrees?.into_iter().collect();
-
-            // Step 5: Build entity context
-            // WHY: Use entity_ids (Vec) for deterministic ordering, not HashMap iteration.
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = degrees.get(id).copied().unwrap_or(0);
-                    let entity_score = entity_scores.get(id).copied().unwrap_or(0.0);
-                    let entity = build_entity_from_node(id, &node.properties, degree, entity_score);
-                    context.add_entity(entity);
-                }
-            }
-
-            // Step 6: Batch fetch edges
-            let edges = self
-                .graph_storage
-                .get_edges_for_nodes_batch(&entity_ids)
+        // Review FB-02-M2: matched hits that resolve to no graph node build no
+        // entity, so the leg still has nothing; fall through like a miss.
+        if context.entities.is_empty() {
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
+                )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "local",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_ENTITY_HITS_WITHOUT_GRAPH_NODES,
+                true,
+            ));
+        }
 
-            for edge in edges.iter().take(self.config.max_relationships) {
-                let rel =
-                    build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
-                context.add_relationship(rel);
-            }
+        // Step 6: Batch fetch edges
+        let edges = self
+            .graph_storage
+            .get_edges_for_nodes_batch(&entity_ids)
+            .await?;
+
+        for edge in edges.iter().take(self.config.max_relationships) {
+            let rel = build_relationship_from_edge(&edge.source, &edge.target, &edge.properties);
+            context.add_relationship(rel);
         }
 
         // Step 7: Collect source_chunk_ids from entities and relationships
@@ -3681,23 +4114,56 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         workspace_id: Option<String>,
         vector_storage: &Arc<dyn VectorStorage>,
     ) -> Result<QueryContext> {
+        // Global is unavailable on this index: no relationship or untyped
+        // search, straight to the chunk search (review FB-02-M3, cost half).
+        if !self
+            .config
+            .effective_available_modes()
+            .contains(&QueryMode::Global)
+        {
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
+                )
+                .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                REASON_NO_RELATIONSHIP_VECTORS,
+                false,
+            ));
+        }
+
         let mut context = QueryContext::new();
         let mut entity_ids: Vec<String> = Vec::new();
         let mut seen_relationships = std::collections::HashSet::new();
 
-        // Step 1: Vector search with HIGH-level keyword embedding
-        let vector_results = vector_storage
-            .query(
-                &embeddings.high_level,
-                self.config.max_relationships * 3,
-                None,
-            )
+        // Step 1: TYPED vector search with HIGH-level keyword embedding, so
+        // chunk and entity vectors cannot crowd the relationships out of the
+        // candidate window (review CX-02-M1, FB-02-M4).
+        let requested = self.config.max_relationships * 3;
+        let relationship_vectors = vector_storage
+            .query_by_type(&embeddings.high_level, requested, "relationship", None)
             .await?;
 
-        // Step 2: Filter to relationship vectors only
-        let relationship_vectors = filter_by_type(vector_results.clone(), VectorType::Relationship);
+        // Tenant-eligible hits, before the score filter (see `typed_miss_reason`).
+        let eligible_hits = relationship_vectors
+            .iter()
+            .filter(|r| self.matches_tenant_filter(&r.metadata, &tenant_id, &workspace_id))
+            .count();
+        if eligible_hits > 0 {
+            context.note_candidates_seen();
+        }
 
-        // Step 3: Extract relationships from vector results
+        // D-18: an endpoint entity takes the maximum score of the relationships
+        // that reach it, instead of a placeholder.
+        let mut endpoint_scores: HashMap<String, f32> = HashMap::new();
+
+        // Step 2/3: Extract relationships from the typed vector results
         for result in relationship_vectors
             .iter()
             .filter(|r| r.score >= self.config.min_score)
@@ -3726,6 +4192,12 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
                 .unwrap_or("");
 
             if !src_id.is_empty() && !tgt_id.is_empty() {
+                for endpoint in [src_id, tgt_id] {
+                    endpoint_scores
+                        .entry(endpoint.to_string())
+                        .and_modify(|s| *s = s.max(result.score))
+                        .or_insert(result.score);
+                }
                 let rel_key = format!("{}->{}:{}", src_id, tgt_id, rel_type);
                 if seen_relationships.insert(rel_key) {
                     let source_chunk_id = result
@@ -3767,62 +4239,46 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             }
         }
 
-        // Step 4: OODA-231: When no relationship vectors exist, fall back to popular entities
-        // WHY: Early return skipped chunk collection, causing 0 sources in response.
+        // Step 4: D-10, D-20: no relationship cleared the threshold, so answer
+        // from the chunks that match the RAW query (through this workspace's
+        // vector storage) and say so on this leg. The popular-entity fallback is
+        // gone.
         if entity_ids.is_empty() {
-            tracing::debug!(
-                workspace_id = ?workspace_id,
-                "OODA-231: No relationship vectors found, falling back to popular entities from graph"
+            let reason = typed_miss_reason(
+                REASON_NO_RELATIONSHIP_VECTORS,
+                REASON_NO_RELATIONSHIP_AT_OR_ABOVE_MIN_SCORE,
+                relationship_vectors.len(),
+                requested,
+                eligible_hits,
             );
-            // Populate context with popular entities from graph
-            let popular = self
-                .graph_storage
-                .get_popular_nodes_with_degree(
-                    self.config.max_entities,
-                    None,
-                    None,
-                    tenant_id.as_deref(),
-                    workspace_id.as_deref(),
+            let naive = self
+                .query_naive_with_vector_storage(
+                    embeddings,
+                    tenant_id,
+                    workspace_id,
+                    vector_storage,
                 )
                 .await?;
+            return Ok(self.record_fallen_leg(
+                naive,
+                "global",
+                FALLBACK_KIND_CHUNK_SEARCH,
+                reason,
+                eligible_hits > 0,
+            ));
+        }
 
-            for (node, degree) in &popular {
-                let entity = build_entity_from_node(&node.id, &node.properties, *degree, 0.0);
+        // Step 5: Batch fetch entity nodes
+        let nodes_map = self.graph_storage.get_nodes_batch(&entity_ids).await?;
+
+        // WHY: Iterate entity_ids (Vec) for deterministic ordering instead of HashMap.
+        // HashMap iteration order is random, causing non-deterministic results.
+        for id in &entity_ids {
+            if let Some(node) = nodes_map.get(id) {
+                let degree = self.graph_storage.node_degree(id).await?;
+                let score = endpoint_scores.get(id).copied().unwrap_or(0.0);
+                let entity = build_entity_from_node(id, &node.properties, degree, score);
                 context.add_entity(entity);
-                entity_ids.push(node.id.clone());
-            }
-
-            // Get edges for fallback entities
-            if !entity_ids.is_empty() {
-                let edges = self
-                    .graph_storage
-                    .get_edges_for_nodes_batch(&entity_ids)
-                    .await?;
-                for edge in edges.iter().take(self.config.max_relationships) {
-                    let rel_key = format!("{}->{}:{}", edge.source, edge.target, "RELATED_TO");
-                    if seen_relationships.insert(rel_key) {
-                        let rel = build_relationship_from_edge(
-                            &edge.source,
-                            &edge.target,
-                            &edge.properties,
-                        );
-                        context.add_relationship(rel);
-                    }
-                }
-            }
-            // NOTE: Don't return early - continue to chunk collection below
-        } else {
-            // Step 5: Batch fetch entity nodes
-            let nodes_map = self.graph_storage.get_nodes_batch(&entity_ids).await?;
-
-            // WHY: Iterate entity_ids (Vec) for deterministic ordering instead of HashMap.
-            // HashMap iteration order is random, causing non-deterministic results.
-            for id in &entity_ids {
-                if let Some(node) = nodes_map.get(id) {
-                    let degree = self.graph_storage.node_degree(id).await?;
-                    let entity = build_entity_from_node(id, &node.properties, degree, 0.5);
-                    context.add_entity(entity);
-                }
             }
         }
 
@@ -3933,6 +4389,12 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
         // entity/relationship context. The old approach gave naive all slots first,
         // which could starve KG-derived chunks even when they were more relevant.
         let mut merged = QueryContext::new();
+
+        // Carry every leg's markers into the merged context, in leg order (D-13).
+        merged.merge_markers_from(&local_context);
+        merged.merge_markers_from(&global_context);
+        merged.merge_markers_from(&naive_context);
+
         let mut seen_chunks = std::collections::HashSet::new();
         let max_chunk_len = local_context
             .chunks
@@ -3959,22 +4421,19 @@ The answer must integrate relevant facts from the Knowledge Graph and Document C
             }
         }
 
-        // Round-robin entities from local+global
-        let mut seen_entities = std::collections::HashSet::new();
+        // Round-robin entities from local+global. An entity both legs return
+        // keeps the HIGHER score (review CX-02-H1).
+        let mut seen_entities: HashMap<String, usize> = HashMap::new();
         let max_entity_len = local_context
             .entities
             .len()
             .max(global_context.entities.len());
         for i in 0..max_entity_len {
             if let Some(e) = local_context.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    merged.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut merged, &mut seen_entities, e);
             }
             if let Some(e) = global_context.entities.get(i) {
-                if seen_entities.insert(e.name.clone()) {
-                    merged.add_entity(e.clone());
-                }
+                merge_entity_keep_stronger(&mut merged, &mut seen_entities, e);
             }
         }
 

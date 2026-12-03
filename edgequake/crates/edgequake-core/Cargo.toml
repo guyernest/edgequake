@@ -1,42 +1,47 @@
 [package]
 name = "edgequake-core"
 description = "Core types and utilities for EdgeQuake RAG system"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-authors.workspace = true
-repository.workspace = true
+version = "0.2.3"
+edition = "2021"
+rust-version = "1.78"
+license = "MIT OR Apache-2.0"
+authors = ["PAIML"]
+repository = "https://github.com/paiml/edgequake-aws"
 
 [features]
 default = []
-pipeline = ["dep:edgequake-pipeline"]
+# pipeline feature removed: edgequake-pipeline not vendored (not required for query path)
 postgres = ["edgequake-storage/postgres", "dep:sqlx"]
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-thiserror = { workspace = true }
-md5 = { workspace = true }
-uuid = { workspace = true }
-tracing = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
-tiktoken-rs = { workspace = true }
-tantivy = { workspace = true }
-edgequake-llm.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+md5 = "0.7"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+tracing = "0.1"
+tokio = { version = "1", features = ["sync"] }
+tiktoken-rs = "0.6"
+tantivy = "0.25"
+edgequake-llm = { path = "../edgequake-llm" }
 edgequake-storage = { path = "../edgequake-storage", default-features = false }
-edgequake-pipeline = { workspace = true, optional = true }
-async-trait.workspace = true
+async-trait = "0.1"
 lru = "0.13"
-sqlx = { workspace = true, optional = true }
-toml = "0.8"
+# Required by domain_config.rs (DomainConfig deserialization with ordered map semantics)
+# Allowlist: intentional addition for v0.2.3 upstream deps (Finding 8)
 indexmap = { version = "2.7", features = ["serde"] }
-anyhow = { workspace = true }
+# Required by domain_config.rs (DomainConfig::from_toml_str / toml::from_str)
+# Allowlist: intentional addition for v0.2.3 upstream deps (Finding 8)
+toml = "0.8"
+# Required by snapshot.rs (SnapshotLoader / checksum computation)
+# Allowlist: intentional addition for v0.2.3 upstream deps (Finding 8)
+anyhow = "1.0"
 sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "json", "uuid"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
-tokio-test = { workspace = true }
+tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
+tokio-test = "0.4"
 edgequake-query = { path = "../edgequake-query" }
 tempfile = "3.10"

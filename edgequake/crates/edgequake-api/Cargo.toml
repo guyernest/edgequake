@@ -1,42 +1,39 @@
 [package]
 name = "edgequake-api"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
 description = "REST API server for EdgeQuake"
+version = "0.2.3"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["PAIML"]
+repository = "https://github.com/paiml/edgequake-aws"
 
 [features]
 default = []
 postgres = ["edgequake-storage/postgres", "edgequake-core/postgres", "edgequake-query/postgres", "dep:sqlx"]
-# Vision mode for PDF extraction using multimodal LLM (requires poppler-utils system package)
-vision = ["edgequake-pdf/vision"]
+vision = []
 
 [dependencies]
-edgequake-core = { path = "../edgequake-core", features = ["pipeline"] }
+edgequake-core = { path = "../edgequake-core" }
 edgequake-schema = { path = "../edgequake-schema" }
 edgequake-storage = { path = "../edgequake-storage" }
-edgequake-storage-aws = { path = "../edgequake-storage-aws" }
 edgequake-llm = { path = "../edgequake-llm" }
 edgequake-pipeline = { path = "../edgequake-pipeline" }
 edgequake-query = { path = "../edgequake-query" }
-edgequake-tasks = { path = "../edgequake-tasks", features = ["postgres"] }
+edgequake-tasks = { path = "../edgequake-tasks" }
 edgequake-auth = { path = "../edgequake-auth" }
 edgequake-rate-limiter = { path = "../edgequake-rate-limiter" }
 edgequake-audit = { path = "../edgequake-audit" }
-# PDF processing with vision LLM support (SPEC-007)
 edgequake-pdf = { path = "../edgequake-pdf" }
-
-axum.workspace = true
+edgequake-storage-aws = { path = "../edgequake-storage-aws" }
+axum = { version = "0.8", features = ["ws"] }
 axum-extra = { version = "0.10", features = ["multipart"] }
-tokio = { workspace = true, features = ["full"] }
+tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 futures-util = "0.3"
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 tower = { version = "0.5", features = ["timeout", "limit"] }
 tower-http = { version = "0.6", features = [
@@ -44,38 +41,30 @@ tower-http = { version = "0.6", features = [
     "trace",
     "compression-gzip",
 ] }
-utoipa.workspace = true
+utoipa = { version = "5.4", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "9", features = ["axum"] }
-uuid.workspace = true
-futures.workspace = true
+uuid = { version = "1.11", features = ["v4", "v5", "serde"] }
+futures = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
-async-trait.workspace = true
-anyhow.workspace = true
+async-trait = "0.1"
+anyhow = "1.0"
 tempfile = "3"
-sqlx = { workspace = true, optional = true }
+sqlx = { version = "0.8", features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "chrono",
+    "json",
+    "uuid",
+], optional = true }
 url = "2.5"
 lazy_static = "1.5"
-
-# File handling
 sha2 = "0.10"
 hex = "0.4"
 rand = "0.9"
 bytes = "1.9"
 
-[[bin]]
-name = "export-openapi"
-path = "src/bin/export-openapi.rs"
-
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
-tower = { version = "0.5", features = ["util"] }
-sqlx = { workspace = true, features = [
-    "runtime-tokio",
-    "postgres",
-    "uuid",
-    "chrono",
-] }
+tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", features = ["blocking", "json"] }
-serial_test = "3.2"
 tempfile = "3"
-urlencoding = "2.1"

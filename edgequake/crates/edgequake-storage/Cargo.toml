@@ -1,33 +1,30 @@
 [package]
 name = "edgequake-storage"
 description = "Storage abstractions and adapters for EdgeQuake RAG system"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-authors.workspace = true
-repository.workspace = true
+version = "0.2.3"
+edition = "2021"
+rust-version = "1.78"
+license = "MIT OR Apache-2.0"
+authors = ["PAIML"]
+repository = "https://github.com/paiml/edgequake-aws"
 
 [features]
 default = []
 postgres = ["dep:sqlx"]
-# Enable all storage backends
 full = ["postgres"]
 
 [dependencies]
-async-trait = { workspace = true }
-tokio = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-uuid = { workspace = true }
+async-trait = "0.1"
+tokio = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4", "serde"] }
 sha2 = "0.10"
-chrono = { workspace = true }
-
-# Optional PostgreSQL dependencies
-sqlx = { workspace = true, optional = true }
+chrono = { version = "0.4", features = ["serde"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "json", "uuid"], optional = true }
 
 [dev-dependencies]
-tokio-test = { workspace = true }
+tokio-test = "0.4"
 uuid = { version = "1.19", features = ["v4"] }

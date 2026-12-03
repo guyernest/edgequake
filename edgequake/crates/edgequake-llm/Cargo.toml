@@ -1,36 +1,29 @@
 [package]
 name = "edgequake-llm"
-version.workspace = true
-edition.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
+version = "0.2.3"
+edition = "2021"
+authors = ["PAIML"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/paiml/edgequake-aws"
 description = "LLM and embedding provider abstraction for EdgeQuake"
 
 [dependencies]
-async-trait.workspace = true
-tokio = { workspace = true, features = ["full"] }
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-async-openai.workspace = true
-reqwest = { version = "0.12", default-features = false, features = [
-    "json",
-    "rustls-tls",
-] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+async-openai = { version = "0.32", features = ["chat-completion", "embedding"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tiktoken-rs = "0.6"
 backoff = { version = "0.4", features = ["tokio"] }
 futures = "0.3"
-
-# BM25 tokenization improvements
 rust-stemmers = "1.2"
 unicode-normalization = "0.1"
-
-# Model configuration (TOML)
 toml = "0.8"
 dirs = "5.0"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
 serial_test = "3.2"
